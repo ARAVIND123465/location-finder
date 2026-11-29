@@ -49,6 +49,7 @@ MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "20"))
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
 APP_PASSWORD = os.getenv("APP_PASSWORD", "changeme")
+APP_EMAIL = os.getenv("APP_EMAIL", "").strip().lower()
 
 # Derive a stable token from the password so it survives server restarts.
 # (For a real app use OAuth / JWT; this is kept simple per the brief.)
@@ -148,10 +149,15 @@ def require_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(s
 @app.post("/api/login")
 async def login(request: Request):
     body = await request.json()
+    email = str(body.get("email", "")).strip().lower()
     password = body.get("password", "")
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address")
+    if APP_EMAIL and email != APP_EMAIL:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
     if password != APP_PASSWORD:
-        raise HTTPException(status_code=401, detail="Wrong password")
-    return {"token": _TOKEN}
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {"token": _TOKEN, "email": email}
 
 
 # ---------------------------------------------------------------------------
@@ -499,6 +505,80 @@ async def review_result(job_id: str, row_index: int, request: Request, _: bool =
     row["status"] = "found"
     row["needs_review"] = False
     return {"ok": True, "row": row, "job": job.to_dict()}
+
+
+@app.post("/api/jobs/{job_id}/retry-waiting")
+async def retry_waiting_rows(job_id: str, background_tasks: BackgroundTasks, _: bool = Depends(require_auth)):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    waiting = [r for r in job.results if r.get("status") == "pending"]
+    if not waiting:
+        return {"ok": True, "retried": 0, "status": job.status}
+    job.status = "running"
+
+    async def _retry_bg():
+        import httpx
+        from ai_extractor import QuotaExhaustedError, extract_with_gemini
+        from config import BROWSER_HEADERS, CONCURRENCY, HTTP_TIMEOUT, USE_PLACES
+        from extractors import extract_indian_address_regex, extract_jsonld, extract_relevant_snippet
+        from fetcher import fetch_pages_httpx, fetch_pages_playwright, normalize_url
+        from places import lookup_google_places
+
+        sem = asyncio.Semaphore(CONCURRENCY)
+        async with httpx.AsyncClient(
+            headers=BROWSER_HEADERS, follow_redirects=True, timeout=httpx.Timeout(HTTP_TIMEOUT)
+        ) as http_client:
+            async def _one(row: dict[str, Any]):
+                url = normalize_url(row["website"])
+                if not url:
+                    return
+                async with sem:
+                    try:
+                        pages = await fetch_pages_httpx(url, http_client)
+                        used_pw = False
+                        if not pages:
+                            pages = await fetch_pages_playwright(url)
+                            used_pw = bool(pages)
+                        extracted = None
+                        if pages:
+                            extracted = extract_jsonld(pages) or extract_indian_address_regex(pages)
+                            if extracted and used_pw:
+                                extracted["source"] = "playwright"
+                            if not extracted:
+                                snippet, primary_url = extract_relevant_snippet(pages)
+                                extracted = await extract_with_gemini(snippet, primary_url)
+                        if not extracted and USE_PLACES:
+                            extracted = await lookup_google_places(http_client, row["company_name"], url)
+
+                        job.pending = max(0, job.pending - 1)
+                        if extracted:
+                            row.update(extracted)
+                            is_rev = row.get("confidence") == "low" or bool(row.get("multiple_locations"))
+                            row["status"] = "needs_review" if is_rev else "found"
+                            row["needs_review"] = is_rev
+                            row["error"] = ""
+                            if is_rev:
+                                job.needs_review += 1
+                            else:
+                                job.found += 1
+                        else:
+                            row["status"] = "not_found"
+                            row["needs_review"] = True
+                            job.not_found += 1
+                    except QuotaExhaustedError:
+                        pass
+                    except Exception as exc:
+                        job.pending = max(0, job.pending - 1)
+                        row["status"] = "error"
+                        row["error"] = str(exc)[:200]
+                        job.error += 1
+
+            await asyncio.gather(*(_one(r) for r in waiting))
+        job.status = "done"
+
+    background_tasks.add_task(_retry_bg)
+    return {"ok": True, "retried": len(waiting), "status": "running"}
 
 
 @app.get("/api/jobs/{job_id}/download")

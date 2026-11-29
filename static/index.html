@@ -105,13 +105,149 @@
   }
 
   /* ── Login View ─────────────────────────────────────────── */
+  @keyframes loginEnter {
+    from { opacity: 0; transform: translateY(14px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes loginShake {
+    0%, 100% { transform: translateX(0); }
+    20%, 60% { transform: translateX(-6px); }
+    40%, 80% { transform: translateX(6px); }
+  }
+  @keyframes mainEnter {
+    from { opacity: 0; transform: translateY(8px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
   .login-wrap {
-    max-width: 420px;
-    margin: 64px auto;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    max-width: 980px;
+    margin: 32px auto;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 16px;
-    padding: 32px;
+    overflow: hidden;
+    min-height: 560px;
+    animation: loginEnter 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .login-left {
+    padding: 36px 44px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    background: var(--surface);
+  }
+  .login-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 24px;
+  }
+  .login-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .login-mode-link {
+    font-size: 13px;
+    color: var(--muted);
+    background: none;
+    border: none;
+    cursor: pointer;
+    font-family: var(--font-sans);
+  }
+  .login-mode-link:hover { color: var(--text); text-decoration: underline; }
+  .login-form-area {
+    max-width: 360px;
+    width: 100%;
+    margin: auto 0;
+  }
+  .login-wrap h1 {
+    font-family: var(--font-serif);
+    font-size: 38px;
+    font-weight: 400;
+    line-height: 1.08;
+    margin-bottom: 16px;
+  }
+  .role-row {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+  }
+  .role-opt {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--secondary);
+    cursor: pointer;
+  }
+  .role-opt input { accent-color: var(--text); cursor: pointer; }
+  @keyframes panelFloat {
+    0%, 100% { transform: translateY(0px) scale(1); }
+    50%      { transform: translateY(-10px) scale(1.03); }
+  }
+  .login-right {
+    background: #EFE9DC;
+    border-left: 1px solid var(--border);
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .login-art {
+    width: 240px;
+    height: 240px;
+    animation: panelFloat 6s ease-in-out infinite;
+  }
+  .login-footer-note {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 16px;
+    text-align: center;
+  }
+  @media (max-width: 768px) {
+    .login-wrap { grid-template-columns: 1fr; min-height: auto; }
+    .login-left { padding: 28px 24px; }
+    .login-right { display: none; }
+  }
+  .login-wrap.shake {
+    animation: loginShake 0.36s ease-in-out;
+  }
+  #main-view {
+    animation: mainEnter 0.35s ease-out both;
+  }
+  .pwd-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .pwd-wrap .text-input {
+    padding-right: 64px;
+    transition: border-color 0.2s ease;
+  }
+  .pwd-toggle {
+    position: absolute;
+    right: 10px;
+    background: none;
+    border: none;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 6px 8px;
+  }
+  .pwd-toggle:hover { color: var(--text); }
+  .btn-primary {
+    transition: opacity 0.15s ease, transform 0.1s ease;
+  }
+  .btn-primary:active:not(:disabled) {
+    transform: scale(0.99);
   }
   .login-wrap h1 {
     font-family: var(--font-serif);
@@ -529,6 +665,7 @@
     <nav class="nav-links" id="header-nav">
       <a href="#job-card" class="nav-link">Jobs</a>
       <a href="#results-section" class="nav-link" id="nav-review-queue">Review queue</a>
+      <span class="mono hidden" id="user-email-badge" style="font-size:12px;color:var(--muted);"></span>
       <button type="button" class="nav-link muted hidden" id="logout-btn">Sign out</button>
     </nav>
   </div>
@@ -536,14 +673,50 @@
 
 <main class="container">
 
-  <!-- ── Login View ────────────────────────────────────────── -->
+  <!-- ── Login View (Split-Screen) ─────────────────────────── -->
   <section id="login-view" class="login-wrap">
-    <h1>Sign in</h1>
-    <p>Enter your team password to access Company Location Finder.</p>
-    <label for="pwd-input" class="field-label">Password</label>
-    <input type="password" id="pwd-input" class="text-input" placeholder="Enter password" autocomplete="current-password" />
-    <div id="login-error" class="error-text hidden">Incorrect password. Please try again.</div>
-    <button type="button" id="login-btn" class="btn btn-primary" style="margin-top: 16px;">Sign in</button>
+    <div class="login-left">
+      <div class="login-top">
+        <span class="login-brand">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+            <circle cx="12" cy="10" r="3"></circle>
+          </svg>
+          Location Finder
+        </span>
+        <span class="login-mode-link">Employee access</span>
+      </div>
+
+      <div class="login-form-area">
+        <h1>Employee sign in</h1>
+
+        <div style="margin-bottom:14px;">
+          <label for="email-input" class="field-label">Company email *</label>
+          <input type="email" id="email-input" class="text-input" placeholder="yourname@company.com" autocomplete="email" />
+        </div>
+
+        <label for="pwd-input" class="field-label">Password *</label>
+        <div class="pwd-wrap">
+          <input type="password" id="pwd-input" class="text-input" placeholder="Enter password" autocomplete="current-password" />
+          <button type="button" id="pwd-toggle" class="pwd-toggle" aria-label="Show password">Show</button>
+        </div>
+
+        <div id="login-error" class="error-text hidden">Invalid email or password. Please try again.</div>
+        <button type="button" id="login-btn" class="btn btn-primary" style="margin-top: 18px;">Sign in</button>
+        <p class="login-footer-note">Internal company tool · Authorized employees only</p>
+      </div>
+      <div></div>
+    </div>
+
+    <div class="login-right" aria-hidden="true">
+      <svg class="login-art" viewBox="0 0 240 240" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <circle cx="120" cy="120" r="96" stroke="#D9D4C7" stroke-width="1.5" />
+        <circle cx="120" cy="120" r="68" stroke="#C2410C" stroke-width="1.5" stroke-dasharray="6 6" />
+        <circle cx="120" cy="120" r="38" fill="#FBF9F4" stroke="#1B1A17" stroke-width="1.5" />
+        <path d="M120 96C110.6 96 103 103.6 103 113C103 125.7 120 144 120 144C120 144 137 125.7 137 113C137 103.6 129.4 96 120 96Z" stroke="#C2410C" stroke-width="2" />
+        <circle cx="120" cy="113" r="5" fill="#1B1A17" />
+      </svg>
+    </div>
   </section>
 
   <!-- ── Main Workspace ────────────────────────────────────── -->
@@ -701,6 +874,7 @@ const show = (...ids) => ids.forEach(id => $(id).classList.remove("hidden"));
 const hide = (...ids) => ids.forEach(id => $(id).classList.add("hidden"));
 
 let token = localStorage.getItem("clf_token") || "";
+let userEmail = localStorage.getItem("clf_email") || "";
 let currentJobId = null;
 let pollTimer = null;
 let allRows = [];
@@ -711,28 +885,59 @@ function checkAuth() {
   if (token) {
     hide("login-view");
     show("main-view", "logout-btn");
+    if (userEmail) {
+      $("user-email-badge").textContent = userEmail;
+      show("user-email-badge");
+    }
   } else {
     show("login-view");
-    hide("main-view", "logout-btn");
+    hide("main-view", "logout-btn", "user-email-badge");
   }
 }
 
+$("pwd-toggle").addEventListener("click", () => {
+  const inp = $("pwd-input");
+  const isPwd = inp.type === "password";
+  inp.type = isPwd ? "text" : "password";
+  $("pwd-toggle").textContent = isPwd ? "Hide" : "Show";
+});
+
 $("login-btn").addEventListener("click", async () => {
+  const email = $("email-input").value.trim();
   const pwd = $("pwd-input").value;
+  const btn = $("login-btn");
+  const card = $("login-view");
   hide("login-error");
+  card.classList.remove("shake");
+  btn.disabled = true;
+  btn.textContent = "Signing in…";
   try {
     const res = await fetch("/api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: pwd }),
+      body: JSON.stringify({ email, password: pwd }),
     });
-    if (!res.ok) { show("login-error"); return; }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      $("login-error").textContent = err.detail || "Invalid email or password.";
+      show("login-error");
+      void card.offsetWidth;
+      card.classList.add("shake");
+      return;
+    }
     const data = await res.json();
     token = data.token;
+    userEmail = data.email || email;
     localStorage.setItem("clf_token", token);
+    localStorage.setItem("clf_email", userEmail);
     checkAuth();
   } catch {
     show("login-error");
+    void card.offsetWidth;
+    card.classList.add("shake");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Sign in";
   }
 });
 
@@ -742,7 +947,9 @@ $("pwd-input").addEventListener("keydown", e => {
 
 $("logout-btn").addEventListener("click", () => {
   token = "";
+  userEmail = "";
   localStorage.removeItem("clf_token");
+  localStorage.removeItem("clf_email");
   if (pollTimer) clearInterval(pollTimer);
   checkAuth();
 });
@@ -1041,8 +1248,21 @@ async function downloadResult(fmt) {
 
 $("download-csv-btn").addEventListener("click", () => downloadResult("csv"));
 $("download-xlsx-btn").addEventListener("click", () => downloadResult("xlsx"));
-$("retry-waiting-btn").addEventListener("click", () => {
-  if (currentJobId) startPolling(currentJobId);
+$("retry-waiting-btn").addEventListener("click", async () => {
+  if (!currentJobId) return;
+  const btn = $("retry-waiting-btn");
+  btn.disabled = true;
+  btn.textContent = "Retrying…";
+  try {
+    const res = await fetch(`/api/jobs/${currentJobId}/retry-waiting`, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token },
+    });
+    if (res.ok) startPolling(currentJobId);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Retry waiting rows";
+  }
 });
 
 checkAuth();
