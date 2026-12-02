@@ -28,6 +28,8 @@ GOOGLE_CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "").strip()
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "").strip()
 
 # Pipeline reliability settings
+SKIP_WEBSITE_CHECK = os.getenv("SKIP_WEBSITE_CHECK", "false").strip().lower() in ("1", "true", "yes")
+STAGE0_CONCURRENCY = int(os.getenv("STAGE0_CONCURRENCY", "50"))
 CONCURRENCY = int(os.getenv("CONCURRENCY", "4"))          # 3-5 rows concurrently
 HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "12.0"))
 PLAYWRIGHT_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_TIMEOUT_MS", "20000"))

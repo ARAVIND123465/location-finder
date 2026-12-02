@@ -30,6 +30,10 @@ OUTPUT_COLUMNS = [
     "enriched_at",
     "search_queries",
     "source_links",
+    "stage0_status",
+    "stage0_reason",
+    "final_url",
+    "http_code",
 ]
 
 
@@ -69,16 +73,37 @@ class LocationDB:
                 attempts INTEGER DEFAULT 0,
                 enriched_at TEXT DEFAULT '',
                 search_queries TEXT DEFAULT '',
-                source_links TEXT DEFAULT ''
+                source_links TEXT DEFAULT '',
+                stage0_status TEXT DEFAULT '',
+                stage0_reason TEXT DEFAULT '',
+                final_url TEXT DEFAULT '',
+                http_code INTEGER DEFAULT 0
             )
             """
         )
         # Migrate existing DBs if columns are missing
-        for col in ("search_queries", "source_links"):
+        for col, col_def in (
+            ("search_queries", "TEXT DEFAULT ''"),
+            ("source_links", "TEXT DEFAULT ''"),
+            ("stage0_status", "TEXT DEFAULT ''"),
+            ("stage0_reason", "TEXT DEFAULT ''"),
+            ("final_url", "TEXT DEFAULT ''"),
+            ("http_code", "INTEGER DEFAULT 0"),
+        ):
             try:
-                self.conn.execute(f"ALTER TABLE companies ADD COLUMN {col} TEXT DEFAULT ''")
+                self.conn.execute(f"ALTER TABLE companies ADD COLUMN {col} {col_def}")
             except sqlite3.OperationalError:
                 pass
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS homepage_cache (
+                domain TEXT PRIMARY KEY,
+                final_url TEXT NOT NULL,
+                html TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS domain_cache (
@@ -140,16 +165,74 @@ class LocationDB:
         self.conn.commit()
         return inserted
 
+    def get_homepage_cache(self, domain: str) -> Optional[tuple[str, str]]:
+        cur = self.conn.execute(
+            "SELECT final_url, html FROM homepage_cache WHERE domain = ?", (domain,)
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        return (row["final_url"], row["html"])
+
+    def set_homepage_cache(self, domain: str, final_url: str, html: str) -> None:
+        if not html:
+            return
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO homepage_cache (domain, final_url, html, updated_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (domain, final_url, html, _utc_now()),
+        )
+        self.conn.commit()
+
+    def save_stage0_result(
+        self,
+        row_id: int,
+        stage0_status: str,
+        stage0_reason: str,
+        final_url: str,
+        http_code: int,
+        final_row_status: Optional[str] = None,
+    ) -> None:
+        """Save Stage 0 result immediately; mark website_down/parked as final statuses."""
+        if final_row_status:
+            self.conn.execute(
+                """
+                UPDATE companies SET
+                    stage0_status = ?,
+                    stage0_reason = ?,
+                    final_url = ?,
+                    http_code = ?,
+                    status = ?,
+                    error = ?,
+                    needs_review = 0,
+                    enriched_at = ?
+                WHERE id = ?
+                """,
+                (stage0_status, stage0_reason, final_url, http_code, final_row_status, stage0_reason, _utc_now(), row_id),
+            )
+        else:
+            self.conn.execute(
+                """
+                UPDATE companies SET
+                    stage0_status = ?,
+                    stage0_reason = ?,
+                    final_url = ?,
+                    http_code = ?,
+                    status = 'locating'
+                WHERE id = ?
+                """,
+                (stage0_status, stage0_reason, final_url, http_code, row_id),
+            )
+        self.conn.commit()
+
     def get_resumable_rows(self) -> list[dict[str, Any]]:
-        """
-        Return rows that are NOT 'done' and NOT 'not_found'.
-        (i.e. pending, processing, error, or needs_review if re-run? Wait:
-        needs_review already has a result; only pending, processing, error need re-processing.)
-        """
+        """Return rows without a final status (resumable across restarts)."""
         cur = self.conn.execute(
             """
             SELECT * FROM companies
-            WHERE status IN ('pending', 'processing', 'error')
+            WHERE status IN ('pending', 'processing', 'checking', 'locating', 'error')
             ORDER BY id ASC
             """
         )
@@ -185,7 +268,11 @@ class LocationDB:
                 attempts = {attempts_sql},
                 enriched_at = ?,
                 search_queries = ?,
-                source_links = ?
+                source_links = ?,
+                stage0_status = COALESCE(NULLIF(?, ''), stage0_status),
+                stage0_reason = COALESCE(NULLIF(?, ''), stage0_reason),
+                final_url = COALESCE(NULLIF(?, ''), final_url),
+                http_code = CASE WHEN ? > 0 THEN ? ELSE http_code END
             WHERE id = ?
             """,
             (
@@ -206,6 +293,11 @@ class LocationDB:
                 _utc_now(),
                 data.get("search_queries") or "",
                 data.get("source_links") or "",
+                data.get("stage0_status") or "",
+                data.get("stage0_reason") or "",
+                data.get("final_url") or "",
+                int(data.get("http_code") or 0),
+                int(data.get("http_code") or 0),
                 row_id,
             ),
         )

@@ -22,7 +22,16 @@ import httpx
 import pandas as pd
 
 from ai_extractor import QuotaExhaustedError, extract_with_gemini
-from config import BROWSER_HEADERS, DB_PATH, MAX_WEB_SEARCH_ROWS, PROJECT_DIR, USE_PLACES, USE_WEB_SEARCH
+from config import (
+    BROWSER_HEADERS,
+    DB_PATH,
+    MAX_WEB_SEARCH_ROWS,
+    PROJECT_DIR,
+    SKIP_WEBSITE_CHECK,
+    STAGE0_CONCURRENCY,
+    USE_PLACES,
+    USE_WEB_SEARCH,
+)
 from db import OUTPUT_COLUMNS, LocationDB
 from extractors import (
     PINCODE_RE,
@@ -44,6 +53,7 @@ from fetcher import (
 from places import lookup_google_places
 from sheets import SheetsWriter, is_sheets_configured
 from web_search import search_company_web
+from website_checker import check_websites_batch
 
 PASS1_CONCURRENCY = 20
 PASS2_CONCURRENCY = 4
@@ -175,7 +185,7 @@ async def run_pipeline(
         cached_hits = 0
         for row in todo:
             cached = db.get_cached_domain(domain_of(row["website"]))
-            if cached and cached.get("status") in ("found", "needs_review", "not_found"):
+            if cached and cached.get("status") in ("found", "needs_review", "not_found", "website_down", "parked"):
                 db.save_result(row["id"], cached, increment_attempt=False)
                 cached_hits += 1
             else:
@@ -185,6 +195,76 @@ async def run_pipeline(
             f"Loaded {len(input_rows)} unique domains ({inserted} new). "
             f"Cached: {cached_hits}, To process: {len(uncached_todo)}."
         )
+
+        # ------------------------------------------------------------------
+        # STAGE 0: Website Check (concurrency 50)
+        # ------------------------------------------------------------------
+        locate_todo: list[dict[str, Any]] = []
+        if SKIP_WEBSITE_CHECK:
+            print("Stage 0 (website check): skipped (SKIP_WEBSITE_CHECK=true)")
+            locate_todo = list(uncached_todo)
+        elif uncached_todo:
+            s0_t0 = time.perf_counter()
+            need_s0 = [r for r in uncached_todo if r.get("stage0_status") not in ("working", "blocked")]
+            already_s0 = [r for r in uncached_todo if r.get("stage0_status") in ("working", "blocked")]
+            locate_todo.extend(already_s0)
+
+            if need_s0:
+                s0_results = await check_websites_batch(
+                    [r["website"] for r in need_s0],
+                    concurrency=STAGE0_CONCURRENCY,
+                )
+                s0_working = 0
+                s0_blocked = 0
+                s0_down = 0
+                s0_parked = 0
+                for row, chk in zip(need_s0, s0_results):
+                    dom = domain_of(row["website"])
+                    if chk.homepage_html:
+                        db.set_homepage_cache(dom, chk.final_url or row["website"], chk.homepage_html)
+                    if chk.should_locate:
+                        db.save_stage0_result(
+                            row["id"], chk.stage0_status, chk.stage0_reason, chk.final_url, chk.http_code
+                        )
+                        row["stage0_status"] = chk.stage0_status
+                        row["stage0_reason"] = chk.stage0_reason
+                        row["final_url"] = chk.final_url
+                        row["http_code"] = chk.http_code
+                        locate_todo.append(row)
+                        if chk.stage0_status == "blocked":
+                            s0_blocked += 1
+                        else:
+                            s0_working += 1
+                    else:
+                        final_st = "parked" if chk.stage0_status == "parked" else "website_down"
+                        db.save_stage0_result(
+                            row["id"],
+                            chk.stage0_status,
+                            chk.stage0_reason,
+                            chk.final_url,
+                            chk.http_code,
+                            final_row_status=final_st,
+                        )
+                        db.set_cached_domain(dom, {
+                            "company_name": row["input_name"],
+                            "status": final_st,
+                            "error": chk.stage0_reason,
+                            "stage0_status": chk.stage0_status,
+                            "stage0_reason": chk.stage0_reason,
+                            "final_url": chk.final_url,
+                            "http_code": chk.http_code,
+                            "needs_review": False,
+                        })
+                        if final_st == "parked":
+                            s0_parked += 1
+                        else:
+                            s0_down += 1
+
+                s0_elapsed = time.perf_counter() - s0_t0
+                print(
+                    f"Stage 0 (website check): {len(need_s0)} checked in {s0_elapsed:.1f}s -> "
+                    f"working={s0_working}, blocked={s0_blocked}, down={s0_down}, parked={s0_parked}"
+                )
 
         domain_sems: dict[str, asyncio.Semaphore] = {}
 
@@ -208,7 +288,12 @@ async def run_pipeline(
             nonlocal p1_solved
             async with p1_sem, _dom_sem(row["website"]):
                 db.mark_processing(row["id"])
-                pages = await fetch_pages_httpx(row["website"], client)
+                if row.get("stage0_status") == "blocked":
+                    # Blocked in Stage 0 -> skip httpx and go directly to Playwright (Pass 2)
+                    unresolved.append(row)
+                    return
+                cached_hp = db.get_homepage_cache(domain_of(row["website"]))
+                pages = await fetch_pages_httpx(row["website"], client, cached_homepage=cached_hp)
                 if pages:
                     pages_by_id[row["id"]] = pages
                     res = extract_jsonld(pages) or extract_indian_address_regex(pages)
@@ -222,11 +307,11 @@ async def run_pipeline(
         async with httpx.AsyncClient(
             headers=BROWSER_HEADERS, follow_redirects=True, timeout=httpx.Timeout(10.0)
         ) as http_client:
-            await asyncio.gather(*(_pass1(r, http_client) for r in uncached_todo))
+            await asyncio.gather(*(_pass1(r, http_client) for r in locate_todo))
 
         p1_elapsed = time.perf_counter() - p1_t0
-        p1_avg = p1_elapsed / len(uncached_todo) if uncached_todo else 0.0
-        print(f"Pass 1 (httpx + code): solved {p1_solved}/{len(uncached_todo)} in {p1_elapsed:.1f}s (avg {p1_avg:.2f}s/row)")
+        p1_avg = p1_elapsed / len(locate_todo) if locate_todo else 0.0
+        print(f"Pass 1 (httpx + code): solved {p1_solved}/{len(locate_todo)} in {p1_elapsed:.1f}s (avg {p1_avg:.2f}s/row)")
 
         # ------------------------------------------------------------------
         # PASS 2: Playwright (concurrency 4, 1 shared browser)

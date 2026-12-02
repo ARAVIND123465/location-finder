@@ -65,16 +65,25 @@ class Job:
         self.filename = filename
         self.file_path = file_path
         self.total = total
+        self.checked = 0
+        self.working = 0
+        self.down = 0
+        self.website_down = 0
+        self.parked = 0
+        self.locating_total = 0
+        self.located = 0
         self.processed = 0
         self.found = 0
         self.not_found = 0
         self.needs_review = 0
         self.error = 0
         self.pending = total
+        self.stage = "queued"       # queued | checking | locating | completed | error
         self.status = "queued"      # queued | running | done | error
         self.error_message = ""
         self.result_path: Optional[Path] = None
         self.csv_path: Optional[Path] = None
+        self.dead_links_path: Optional[Path] = None
         self.sheet_url: Optional[str] = None
         self.results: list[dict[str, Any]] = []
         self.created_at = datetime.utcnow().isoformat()
@@ -104,12 +113,20 @@ class Job:
             "job_id": self.job_id,
             "filename": self.filename,
             "total": self.total,
+            "checked": self.checked,
+            "working": self.working,
+            "down": self.down,
+            "website_down": self.website_down,
+            "parked": self.parked,
+            "locating_total": self.locating_total,
+            "located": self.located,
             "processed": self.processed,
             "found": self.found,
             "not_found": self.not_found,
             "needs_review": self.needs_review,
             "error": self.error,
             "pending": self.pending,
+            "stage": self.stage,
             "status": self.status,
             "error_message": self.error_message,
             "sheet_url": self.sheet_url,
@@ -212,23 +229,34 @@ async def upload_file(file: UploadFile, _: bool = Depends(require_auth)):
 # ---------------------------------------------------------------------------
 
 async def run_extraction(job: Job):
-    """Background coroutine: runs the 5-step pipeline and pushes progress events."""
+    """Background coroutine: Stage 0 website check -> Location pipeline."""
     job.status = "running"
+    job.stage = "checking"
     job.push_event({"type": "started", **job.to_dict()})
 
     try:
+        import certifi
         import httpx
         from datetime import timezone
         from ai_extractor import QuotaExhaustedError, extract_with_gemini
-        from config import BROWSER_HEADERS, CONCURRENCY, HTTP_TIMEOUT, USE_PLACES
+        from config import (
+            BROWSER_HEADERS,
+            CONCURRENCY,
+            HTTP_TIMEOUT,
+            SKIP_WEBSITE_CHECK,
+            STAGE0_CONCURRENCY,
+            USE_PLACES,
+        )
         from extractors import (
             extract_indian_address_regex,
             extract_jsonld,
             extract_relevant_snippet,
         )
-        from fetcher import fetch_pages_httpx, fetch_pages_playwright, normalize_url
+        from fetcher import domain_of, fetch_pages_httpx, fetch_pages_playwright, normalize_url
+        from pipeline import _finalize_result
         from places import lookup_google_places
         from sheets import DomainCache, SheetsWriter, is_sheets_configured
+        from website_checker import WebsiteCheckResult, check_websites_batch
 
         suffix = job.file_path.suffix.lower()
         df = (
@@ -248,7 +276,7 @@ async def run_extraction(job: Job):
 
         urls = [normalize_url(v) for v in df[web_col]]
         names = [str(v).strip() if pd.notna(v) else "" for v in df[name_col]]
-        valid_pairs = [(u, n) for u, n in zip(urls, names) if u]
+        valid_pairs = [(i, u, n) for i, (u, n) in enumerate(zip(urls, names)) if u]
 
         cache = DomainCache()
         sheets_writer: Optional[SheetsWriter] = None
@@ -261,9 +289,86 @@ async def run_extraction(job: Job):
         job.processed = 0
         job.push_event({"type": "progress", **job.to_dict()})
 
+        # ------------------------------------------------------------------
+        # STAGE 0: Website Check
+        # ------------------------------------------------------------------
+        homepage_cache: dict[str, tuple[str, str]] = {}
+        stage0_by_idx: dict[int, WebsiteCheckResult] = {}
+        locate_items: list[tuple[int, str, str, WebsiteCheckResult]] = []
+
+        if SKIP_WEBSITE_CHECK:
+            job.checked = len(valid_pairs)
+            job.working = len(valid_pairs)
+            for row_pos, url, name in valid_pairs:
+                chk = WebsiteCheckResult(input_url=url, stage0_status="working", stage0_reason="skipped")
+                stage0_by_idx[row_pos] = chk
+                locate_items.append((row_pos, url, name, chk))
+        else:
+            def _on_s0(chk: WebsiteCheckResult) -> None:
+                job.checked += 1
+                if chk.should_locate:
+                    job.working += 1
+                else:
+                    job.down += 1
+                    if chk.stage0_status == "parked":
+                        job.parked += 1
+                    else:
+                        job.website_down += 1
+
+            s0_results = await check_websites_batch(
+                [u for _, u, _ in valid_pairs],
+                concurrency=STAGE0_CONCURRENCY,
+                on_checked=_on_s0,
+            )
+
+            for (row_pos, url, name), chk in zip(valid_pairs, s0_results):
+                stage0_by_idx[row_pos] = chk
+                if chk.homepage_html:
+                    homepage_cache[domain_of(url)] = (chk.final_url or url, chk.homepage_html)
+                if chk.should_locate:
+                    locate_items.append((row_pos, url, name, chk))
+                else:
+                    final_st = "parked" if chk.stage0_status == "parked" else "website_down"
+                    job.processed += 1
+                    job.pending = max(0, job.pending - 1)
+                    row_obj = {
+                        "index": len(job.results),
+                        "website": url,
+                        "company_name": name,
+                        "address": "",
+                        "city": "",
+                        "state": "",
+                        "country": "",
+                        "pincode": "",
+                        "multiple_locations": False,
+                        "source": "",
+                        "source_url": chk.final_url or "",
+                        "evidence": "",
+                        "confidence": "",
+                        "status": final_st,
+                        "error": chk.stage0_reason,
+                        "stage0_status": chk.stage0_status,
+                        "stage0_reason": chk.stage0_reason,
+                        "final_url": chk.final_url or "",
+                        "http_code": chk.http_code or 0,
+                        "needs_review": False,
+                        "processed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    }
+                    job.results.append(row_obj)
+                    if sheets_writer is not None:
+                        sheets_writer.add_row(url, row_obj, False)
+
+        # ------------------------------------------------------------------
+        # STAGE 1+: Location Finder (only working + blocked sites)
+        # ------------------------------------------------------------------
+        job.stage = "locating"
+        job.locating_total = len(locate_items)
+        job.located = 0
+        job.push_event({"type": "progress", **job.to_dict()})
+
         sem = asyncio.Semaphore(CONCURRENCY)
 
-        async def process_one(url: str, input_name: str) -> dict:
+        async def process_one(url: str, input_name: str, chk: WebsiteCheckResult) -> dict:
             async with sem:
                 res: dict[str, Any] = {
                     "company_name": input_name,
@@ -279,14 +384,21 @@ async def run_extraction(job: Job):
                     "confidence": "",
                     "status": "not_found",
                     "error": "",
+                    "stage0_status": chk.stage0_status,
+                    "stage0_reason": chk.stage0_reason,
+                    "final_url": chk.final_url or "",
+                    "http_code": chk.http_code or 0,
                     "needs_review": False,
                     "processed_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                 }
                 try:
-                    pages = await fetch_pages_httpx(url, http_client)
+                    pages: list[tuple[str, str]] = []
                     used_playwright = False
+                    if chk.stage0_status != "blocked":
+                        cached_hp = homepage_cache.get(domain_of(url))
+                        pages = await fetch_pages_httpx(url, http_client, cached_homepage=cached_hp)
                     if not pages:
-                        pages = await fetch_pages_playwright(url)
+                        pages = await fetch_pages_playwright(chk.final_url or url)
                         if pages:
                             used_playwright = True
 
@@ -313,14 +425,7 @@ async def run_extraction(job: Job):
 
                     if extracted:
                         res.update(extracted)
-                        if not res.get("company_name"):
-                            res["company_name"] = input_name
-                        is_review = (
-                            res.get("confidence") == "low"
-                            or bool(res.get("multiple_locations"))
-                        )
-                        res["status"] = "needs_review" if is_review else "found"
-                        res["needs_review"] = is_review
+                        res = _finalize_result(res, input_name)
                     else:
                         res["status"] = "not_found"
                         res["needs_review"] = True
@@ -330,11 +435,12 @@ async def run_extraction(job: Job):
                     res["needs_review"] = True
                 return res
 
-        async def tracked_process(url: str, input_name: str) -> dict:
-            result = await process_one(url, input_name)
+        async def tracked_process(row_pos: int, url: str, input_name: str, chk: WebsiteCheckResult) -> tuple[int, dict]:
+            result = await process_one(url, input_name, chk)
             st = result.get("status", "error")
+            job.located += 1
             job.processed += 1
-            job.pending = max(0, job.total - job.processed)
+            job.pending = max(0, job.pending - 1)
             if st == "found":
                 job.found += 1
             elif st == "needs_review":
@@ -362,48 +468,76 @@ async def run_extraction(job: Job):
                 "confidence": result.get("confidence") or "",
                 "status": st,
                 "error": result.get("error") or "",
+                "stage0_status": result.get("stage0_status") or "",
+                "stage0_reason": result.get("stage0_reason") or "",
+                "final_url": result.get("final_url") or "",
+                "http_code": result.get("http_code") or 0,
                 "needs_review": bool(result.get("needs_review")),
             })
             job.push_event({"type": "progress", "url": url, **job.to_dict()})
-            return result
+            return row_pos, result
 
         async with httpx.AsyncClient(
             headers=BROWSER_HEADERS,
             follow_redirects=True,
+            verify=certifi.where(),
             timeout=httpx.Timeout(HTTP_TIMEOUT),
         ) as http_client:
-            run_results = await asyncio.gather(
-                *(tracked_process(u, n) for u, n in valid_pairs)
+            located_pairs = await asyncio.gather(
+                *(tracked_process(pos, u, n, chk) for pos, u, n, chk in locate_items)
             )
 
         if sheets_writer is not None:
             sheets_writer.flush()
         cache.save()
 
-        res_iter = iter(run_results)
+        located_by_pos = {pos: r for pos, r in located_pairs}
         fields = [
             "company_name", "address", "city", "state", "country", "pincode",
             "multiple_locations", "source", "source_url", "evidence",
-            "confidence", "status", "error", "needs_review", "processed_at",
+            "confidence", "status", "error", "stage0_status", "stage0_reason",
+            "final_url", "http_code", "needs_review", "processed_at",
         ]
         rows = []
-        for u in urls:
-            r = next(res_iter) if u else {"status": "not_found", "needs_review": True}
+        for idx, u in enumerate(urls):
+            if not u:
+                r = {"status": "not_found", "needs_review": True}
+            elif idx in located_by_pos:
+                r = located_by_pos[idx]
+            else:
+                chk = stage0_by_idx[idx]
+                r = {
+                    "company_name": names[idx],
+                    "status": "parked" if chk.stage0_status == "parked" else "website_down",
+                    "error": chk.stage0_reason,
+                    "stage0_status": chk.stage0_status,
+                    "stage0_reason": chk.stage0_reason,
+                    "final_url": chk.final_url,
+                    "http_code": chk.http_code,
+                    "needs_review": False,
+                }
             rows.append({f: r.get(f) for f in fields})
 
         out = pd.concat([df.reset_index(drop=True), pd.DataFrame(rows)], axis=1)
 
         result_path = RESULTS_DIR / f"{job.job_id}_results.xlsx"
         csv_path = RESULTS_DIR / f"{job.job_id}_results.csv"
+        dead_links_path = RESULTS_DIR / f"{job.job_id}_dead_links.csv"
         out.to_excel(result_path, index=False)
         out.to_csv(csv_path, index=False)
+        dead_df = out[out["status"].isin(["website_down", "parked"])]
+        dead_df.to_csv(dead_links_path, index=False)
+
         job.result_path = result_path
         job.csv_path = csv_path
+        job.dead_links_path = dead_links_path
+        job.stage = "completed"
         job.status = "done"
         job.finished_at = datetime.utcnow().isoformat()
         job.push_event({"type": "done", **job.to_dict()})
 
     except Exception as e:
+        job.stage = "error"
         job.status = "error"
         job.error_message = str(e)[:300]
         job.finished_at = datetime.utcnow().isoformat()
@@ -581,8 +715,27 @@ async def retry_waiting_rows(job_id: str, background_tasks: BackgroundTasks, _: 
     return {"ok": True, "retried": len(waiting), "status": "running"}
 
 
+@app.get("/api/jobs/{job_id}/download-dead-links")
+async def download_dead_links(job_id: str, _: bool = Depends(require_auth)):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != "done":
+        raise HTTPException(status_code=409, detail="Results not ready yet")
+    if not job.dead_links_path or not job.dead_links_path.exists():
+        raise HTTPException(status_code=404, detail="Dead links file not found")
+    return FileResponse(
+        path=str(job.dead_links_path),
+        filename=f"dead_links_{job.job_id}.csv",
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="dead_links_{job.job_id}.csv"'},
+    )
+
+
 @app.get("/api/jobs/{job_id}/download")
-async def download_results(job_id: str, format: str = "xlsx", _: bool = Depends(require_auth)):
+async def download_results(job_id: str, format: str = "xlsx", dead_links: bool = False, _: bool = Depends(require_auth)):
+    if dead_links:
+        return await download_dead_links(job_id, True)
     job = JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")

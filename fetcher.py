@@ -18,6 +18,7 @@ import httpx
 from config import BROWSER_HEADERS, PLAYWRIGHT_TIMEOUT_MS
 
 PASS1_PATHS = ["/", "/contact", "/contact-us", "/about-us", "/privacy-policy"]
+PASS1_SUBPATHS = ["/contact", "/contact-us", "/about-us", "/privacy-policy"]
 REQUEST_TIMEOUT = 10.0
 SITE_TIMEOUT = 30.0
 
@@ -80,25 +81,38 @@ async def _fetch_one_httpx(
 
 
 async def fetch_pages_httpx(
-    base_url: str, client: httpx.AsyncClient
+    base_url: str,
+    client: httpx.AsyncClient,
+    cached_homepage: Optional[tuple[str, str]] = None,
 ) -> list[tuple[str, str]]:
-    """Fetch PASS1_PATHS concurrently within a 30s per-site total timeout."""
+    """
+    Fetch subpaths concurrently within a 30s per-site total timeout.
+    Reuses cached_homepage (final_url, html) from Stage 0 so '/' is never fetched twice.
+    """
+    effective_base = (cached_homepage[0] if cached_homepage and cached_homepage[0] else base_url)
+    paths = PASS1_SUBPATHS if cached_homepage else PASS1_PATHS
+
     urls = []
     seen: set[str] = set()
-    for p in PASS1_PATHS:
-        u = urljoin(base_url.rstrip("/") + "/", p.lstrip("/"))
+    for p in paths:
+        u = urljoin(effective_base.rstrip("/") + "/", p.lstrip("/"))
         if u not in seen:
             seen.add(u)
             urls.append(u)
+
+    pages: list[tuple[str, str]] = []
+    if cached_homepage and _is_usable_html(cached_homepage[1]):
+        pages.append(cached_homepage)
 
     try:
         results = await asyncio.wait_for(
             asyncio.gather(*(_fetch_one_httpx(client, u) for u in urls)),
             timeout=SITE_TIMEOUT,
         )
-        return [r for r in results if r is not None]
+        pages.extend(r for r in results if r is not None)
     except asyncio.TimeoutError:
-        return []
+        pass
+    return pages
 
 
 async def fetch_pages_playwright_with_browser(

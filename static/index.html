@@ -782,6 +782,7 @@
         <div class="download-row">
           <button type="button" class="btn btn-black" id="download-csv-btn" disabled>Download CSV</button>
           <button type="button" class="btn btn-outline" id="download-xlsx-btn" disabled>Download Excel</button>
+          <button type="button" class="btn btn-outline" id="download-dead-btn" disabled>Download dead links</button>
           <button type="button" class="btn btn-outline hidden" id="retry-waiting-btn">Retry waiting rows</button>
         </div>
       </div>
@@ -797,6 +798,8 @@
           <button type="button" class="pill-btn" data-filter="found" id="pill-found">Found 0</button>
           <button type="button" class="pill-btn" data-filter="needs_review" id="pill-review">Needs review 0</button>
           <button type="button" class="pill-btn" data-filter="not_found" id="pill-notfound">Not found 0</button>
+          <button type="button" class="pill-btn" data-filter="website_down" id="pill-down">Website down 0</button>
+          <button type="button" class="pill-btn" data-filter="parked" id="pill-parked">Parked 0</button>
         </div>
       </div>
 
@@ -994,6 +997,7 @@ async function uploadSelectedFile(file) {
     $("start-btn").disabled = false;
     $("download-csv-btn").disabled = true;
     $("download-xlsx-btn").disabled = true;
+    $("download-dead-btn").disabled = true;
     allRows = [];
     renderTable();
   } catch (e) {
@@ -1034,6 +1038,7 @@ $("start-btn").addEventListener("click", async () => {
     $("start-btn").disabled = false;
     return;
   }
+  $("download-dead-btn").disabled = true;
 
   startPolling(currentJobId);
 });
@@ -1068,7 +1073,18 @@ function startPolling(jobId) {
 function updateJobCard(job) {
   const total = job.total || 0;
   const processed = job.processed || 0;
-  const pct = total > 0 ? Math.round((processed / total) * 100) : 0;
+  const checked = job.checked || 0;
+  const working = job.working || 0;
+  const down = job.down || 0;
+  const locatingTotal = job.locating_total || total;
+  const located = job.located || 0;
+
+  let pct = total > 0 ? Math.round((processed / total) * 100) : 0;
+  if (job.stage === "checking" && total > 0) {
+    pct = Math.round((checked / total) * 100);
+  } else if (job.stage === "locating" && locatingTotal > 0) {
+    pct = Math.round((located / locatingTotal) * 100);
+  }
 
   $("progress-fill").style.width = pct + "%";
   $("progress-bar-wrap").setAttribute("aria-valuenow", String(pct));
@@ -1076,33 +1092,42 @@ function updateJobCard(job) {
   const foundCount = job.found || 0;
   const reviewCount = job.needs_review || 0;
   const notFoundCount = (job.not_found || 0) + (job.error || 0);
+  const downCount = job.website_down || 0;
+  const parkedCount = job.parked || 0;
 
   $("cnt-found").textContent = foundCount;
   $("cnt-review").textContent = reviewCount;
-  $("cnt-notfound").textContent = notFoundCount;
+  $("cnt-notfound").textContent = notFoundCount + downCount + parkedCount;
 
   $("pill-all").textContent = `All ${allRows.length || total}`;
   $("pill-found").textContent = `Found ${foundCount}`;
   $("pill-review").textContent = `Needs review ${reviewCount}`;
   $("pill-notfound").textContent = `Not found ${notFoundCount}`;
+  $("pill-down").textContent = `Website down ${downCount}`;
+  $("pill-parked").textContent = `Parked ${parkedCount}`;
 
   const chip = $("job-status-chip");
-  if (job.status === "done") {
+  if (job.stage === "completed" || job.status === "done") {
     chip.textContent = "Completed";
     chip.className = "chip chip-found";
     $("progress-label").textContent = `Completed — ${processed} of ${total} websites processed`;
     $("download-csv-btn").disabled = false;
     $("download-xlsx-btn").disabled = false;
+    $("download-dead-btn").disabled = false;
     if ((job.pending || 0) > 0) show("retry-waiting-btn");
     else hide("retry-waiting-btn");
-  } else if (job.status === "error") {
+  } else if (job.status === "error" || job.stage === "error") {
     chip.textContent = "Error";
     chip.className = "chip chip-notfound";
     $("progress-label").textContent = job.error_message || "Job failed";
-  } else if (job.status === "running") {
-    chip.textContent = "Processing";
+  } else if (job.stage === "checking") {
+    chip.textContent = "Checking";
     chip.className = "chip chip-review";
-    $("progress-label").textContent = `Processing ${processed}/${total} websites`;
+    $("progress-label").textContent = `Checking websites: ${checked} / ${total} · ${working} working · ${down} down`;
+  } else if (job.stage === "locating" || job.status === "running") {
+    chip.textContent = "Locating";
+    chip.className = "chip chip-review";
+    $("progress-label").textContent = `Finding locations: ${located} / ${locatingTotal}`;
   } else {
     chip.textContent = "Waiting";
     chip.className = "chip chip-waiting";
@@ -1128,6 +1153,8 @@ function statusChipHtml(row) {
   if (row.status === "found") return `<span class="chip chip-found">Found</span>`;
   if (row.status === "needs_review") return `<span class="chip chip-review">Needs review</span>`;
   if (row.status === "pending") return `<span class="chip chip-review">Waiting, will retry</span>`;
+  if (row.status === "website_down") return `<span class="chip chip-notfound">Website down</span>`;
+  if (row.status === "parked") return `<span class="chip chip-notfound">Parked</span>`;
   if (row.status === "error") return `<span class="chip chip-notfound">Error</span>`;
   return `<span class="chip chip-notfound">Not found</span>`;
 }
@@ -1155,14 +1182,18 @@ function renderTable() {
     const reviewBtn = r.status === "needs_review"
       ? `<button type="button" class="btn btn-outline btn-sm" onclick="openReviewModal(${r.index})">Review</button>`
       : "";
+    const reasonText = (r.status === "website_down" || r.status === "parked") && (r.stage0_reason || r.error)
+      ? `<span class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(r.stage0_reason || r.error)}</span>`
+      : "";
+    const addrDisplay = escapeHtml(r.address) || (reasonText ? "" : "–");
     return `
       <tr>
         <td>${escapeHtml(r.company_name) || "–"}</td>
-        <td class="td-address">${escapeHtml(r.address) || "–"}</td>
+        <td class="td-address">${addrDisplay || escapeHtml(r.stage0_reason || r.error) || "–"}</td>
         <td>${escapeHtml(r.city) || "–"}</td>
         <td class="td-mono">${escapeHtml(r.pincode) || "–"}</td>
         <td class="td-mono">${escapeHtml(r.source) || "–"}</td>
-        <td class="td-status"><div class="status-wrap">${statusChipHtml(r)}${reviewBtn}</div></td>
+        <td class="td-status"><div class="status-wrap">${statusChipHtml(r)}${reasonText}${reviewBtn}</div></td>
       </tr>
     `;
   }).join("");
@@ -1248,6 +1279,25 @@ async function downloadResult(fmt) {
 
 $("download-csv-btn").addEventListener("click", () => downloadResult("csv"));
 $("download-xlsx-btn").addEventListener("click", () => downloadResult("xlsx"));
+$("download-dead-btn").addEventListener("click", async () => {
+  if (!currentJobId) return;
+  const res = await fetch(`/api/jobs/${currentJobId}/download-dead-links`, {
+    headers: { Authorization: "Bearer " + token },
+  });
+  if (!res.ok) {
+    alert("Download failed: " + res.statusText);
+    return;
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `dead_links_${currentJobId}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
 $("retry-waiting-btn").addEventListener("click", async () => {
   if (!currentJobId) return;
   const btn = $("retry-waiting-btn");
