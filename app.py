@@ -40,20 +40,22 @@ from fastapi.staticfiles import StaticFiles
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=_ENV_PATH)
 
-UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
-RESULTS_DIR = Path(__file__).resolve().parent / "results"
-UPLOAD_DIR.mkdir(exist_ok=True)
-RESULTS_DIR.mkdir(exist_ok=True)
+_BASE_DIR = Path(__file__).resolve().parent
+_DATA_DIR = Path("/tmp/clf_data") if os.getenv("VERCEL") else _BASE_DIR
+UPLOAD_DIR = _DATA_DIR / "uploads"
+RESULTS_DIR = _DATA_DIR / "results"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "20"))
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
-APP_PASSWORD = os.getenv("APP_PASSWORD", "changeme")
+APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 APP_EMAIL = os.getenv("APP_EMAIL", "").strip().lower()
 
 # Derive a stable token from the password so it survives server restarts.
 # (For a real app use OAuth / JWT; this is kept simple per the brief.)
-_TOKEN = hashlib.sha256(f"clf-{APP_PASSWORD}".encode()).hexdigest()
+_TOKEN = hashlib.sha256(f"clf-{APP_PASSWORD or 'open'}".encode()).hexdigest()
 
 # ---------------------------------------------------------------------------
 # In-memory job store (good enough for < 50 concurrent users)
@@ -166,13 +168,13 @@ def require_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(s
 @app.post("/api/login")
 async def login(request: Request):
     body = await request.json()
-    email = str(body.get("email", "")).strip().lower()
-    password = body.get("password", "")
-    if not email or "@" not in email:
-        raise HTTPException(status_code=400, detail="Please enter a valid email address")
-    if APP_EMAIL and email != APP_EMAIL:
+    email = str(body.get("email", "")).strip()
+    password = str(body.get("password", "")).strip()
+    if not email or not password:
+        raise HTTPException(status_code=400, detail="Please enter your email and password")
+    if APP_EMAIL and email.lower() != APP_EMAIL:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    if password != APP_PASSWORD:
+    if APP_PASSWORD and password != APP_PASSWORD:
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"token": _TOKEN, "email": email}
 
