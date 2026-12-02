@@ -52,9 +52,9 @@ MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
 APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 APP_EMAIL = os.getenv("APP_EMAIL", "").strip().lower()
+RESTRICT_LOGIN = os.getenv("RESTRICT_LOGIN", "false").strip().lower() in ("1", "true", "yes")
 
-# Derive a stable token from the password so it survives server restarts.
-# (For a real app use OAuth / JWT; this is kept simple per the brief.)
+# Derive a stable token so it survives server restarts.
 _TOKEN = hashlib.sha256(f"clf-{APP_PASSWORD or 'open'}".encode()).hexdigest()
 
 # ---------------------------------------------------------------------------
@@ -172,10 +172,11 @@ async def login(request: Request):
     password = str(body.get("password", "")).strip()
     if not email or not password:
         raise HTTPException(status_code=400, detail="Please enter your email and password")
-    if APP_EMAIL and email.lower() != APP_EMAIL:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    if APP_PASSWORD and password != APP_PASSWORD:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if RESTRICT_LOGIN:
+        if APP_EMAIL and email.lower() != APP_EMAIL:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+        if APP_PASSWORD and password != APP_PASSWORD:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"token": _TOKEN, "email": email}
 
 

@@ -922,7 +922,7 @@ $("login-btn").addEventListener("click", async () => {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      $("login-error").textContent = err.detail || "Invalid email or password.";
+      $("login-error").textContent = err.detail || `Login failed (HTTP ${res.status}). Check that the backend server is running.`;
       show("login-error");
       void card.offsetWidth;
       card.classList.add("shake");
