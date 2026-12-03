@@ -1,9 +1,10 @@
 """
-SQLite persistence for the restartable location pipeline.
-Every row is stored with status:
-  pending | processing | done | not_found | needs_review | error
+SQLite persistence for the single-engine restartable location pipeline.
+Stores both `jobs` and `companies` (rows keyed by (job_id, website)),
+plus `domain_cache` and `homepage_cache`.
 """
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from config import DB_PATH
 OUTPUT_COLUMNS = [
     "company_name",
     "address",
+    "full_address",
     "city",
     "state",
     "country",
@@ -24,6 +26,7 @@ OUTPUT_COLUMNS = [
     "evidence",
     "confidence",
     "status",
+    "needs_review_reason",
     "error",
     "needs_review",
     "attempts",
@@ -44,20 +47,52 @@ def _utc_now() -> str:
 class LocationDB:
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = Path(db_path)
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
 
     def _init_schema(self) -> None:
         self.conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_id TEXT PRIMARY KEY,
+                filename TEXT DEFAULT '',
+                file_path TEXT DEFAULT '',
+                total_rows INTEGER DEFAULT 0,
+                locating_total INTEGER DEFAULT 0,
+                stage TEXT DEFAULT 'queued',
+                status TEXT DEFAULT 'queued',
+                error_message TEXT DEFAULT '',
+                result_path TEXT DEFAULT '',
+                csv_path TEXT DEFAULT '',
+                dead_links_path TEXT DEFAULT '',
+                sheet_url TEXT DEFAULT '',
+                created_at TEXT DEFAULT '',
+                finished_at TEXT DEFAULT ''
+            )
+            """
+        )
+
+        # Check if companies table exists without job_id (migrate safely)
+        cur = self.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='companies'")
+        if cur.fetchone():
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(companies)").fetchall()}
+            if "job_id" not in cols:
+                self.conn.execute("ALTER TABLE companies RENAME TO companies_legacy_v1")
+
+        self.conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS companies (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL DEFAULT 'cli',
                 input_name TEXT,
-                website TEXT UNIQUE NOT NULL,
+                website TEXT NOT NULL,
                 linkedin_url TEXT,
                 company_name TEXT,
                 address TEXT,
+                full_address TEXT DEFAULT '',
                 city TEXT,
                 state TEXT,
                 country TEXT,
@@ -68,6 +103,7 @@ class LocationDB:
                 evidence TEXT DEFAULT '',
                 confidence TEXT DEFAULT '',
                 status TEXT DEFAULT 'pending',
+                needs_review_reason TEXT DEFAULT '',
                 error TEXT DEFAULT '',
                 needs_review INTEGER DEFAULT 0,
                 attempts INTEGER DEFAULT 0,
@@ -77,12 +113,14 @@ class LocationDB:
                 stage0_status TEXT DEFAULT '',
                 stage0_reason TEXT DEFAULT '',
                 final_url TEXT DEFAULT '',
-                http_code INTEGER DEFAULT 0
+                http_code INTEGER DEFAULT 0,
+                UNIQUE(job_id, website)
             )
             """
         )
-        # Migrate existing DBs if columns are missing
         for col, col_def in (
+            ("full_address", "TEXT DEFAULT ''"),
+            ("needs_review_reason", "TEXT DEFAULT ''"),
             ("search_queries", "TEXT DEFAULT ''"),
             ("source_links", "TEXT DEFAULT ''"),
             ("stage0_status", "TEXT DEFAULT ''"),
@@ -94,6 +132,7 @@ class LocationDB:
                 self.conn.execute(f"ALTER TABLE companies ADD COLUMN {col} {col_def}")
             except sqlite3.OperationalError:
                 pass
+
         self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS homepage_cache (
@@ -118,12 +157,80 @@ class LocationDB:
     def close(self) -> None:
         self.conn.close()
 
-    def get_cached_domain(self, domain: str) -> Optional[dict[str, Any]]:
-        import json
-        cur = self.conn.execute(
-            "SELECT result_json FROM domain_cache WHERE domain = ?", (domain,)
+    # ------------------------------------------------------------------
+    # Jobs table helpers
+    # ------------------------------------------------------------------
+
+    def create_job(self, job_id: str, filename: str, file_path: str, total_rows: int) -> dict[str, Any]:
+        now = _utc_now()
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO jobs (
+                job_id, filename, file_path, total_rows, stage, status, created_at
+            ) VALUES (?, ?, ?, ?, 'queued', 'queued', ?)
+            """,
+            (job_id, filename, str(file_path), total_rows, now),
         )
-        row = cur.fetchone()
+        self.conn.commit()
+        return self.get_job(job_id) or {}
+
+    def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        row = self.conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_job(self, job_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [job_id]
+        self.conn.execute(f"UPDATE jobs SET {cols} WHERE job_id = ?", vals)
+        self.conn.commit()
+
+    def mark_interrupted_jobs(self) -> list[str]:
+        """Mark any unfinished jobs from a previous server run as 'interrupted'."""
+        rows = self.conn.execute(
+            "SELECT job_id FROM jobs WHERE stage IN ('checking', 'locating', 'running') OR status = 'running'"
+        ).fetchall()
+        ids = [r["job_id"] for r in rows]
+        if ids:
+            self.conn.execute(
+                """
+                UPDATE jobs SET stage = 'interrupted', status = 'interrupted'
+                WHERE stage IN ('checking', 'locating', 'running') OR status = 'running'
+                """
+            )
+            self.conn.commit()
+        return ids
+
+    # ------------------------------------------------------------------
+    # Caches
+    # ------------------------------------------------------------------
+
+    def get_homepage_cache(self, domain: str) -> Optional[tuple[str, str]]:
+        row = self.conn.execute(
+            "SELECT final_url, html FROM homepage_cache WHERE domain = ?", (domain,)
+        ).fetchone()
+        return (row["final_url"], row["html"]) if row else None
+
+    def set_homepage_cache(self, domain: str, final_url: str, html: str) -> None:
+        if not html:
+            return
+        self.conn.execute(
+            "INSERT OR REPLACE INTO homepage_cache (domain, final_url, html, updated_at) VALUES (?, ?, ?, ?)",
+            (domain, final_url, html, _utc_now()),
+        )
+        self.conn.commit()
+
+    def get_cached_domain(self, domain: str) -> Optional[dict[str, Any]]:
+        row = self.conn.execute(
+            "SELECT result_json FROM domain_cache WHERE domain = ?", (domain,)
+        ).fetchone()
         if not row:
             return None
         try:
@@ -132,23 +239,19 @@ class LocationDB:
             return None
 
     def set_cached_domain(self, domain: str, data: dict[str, Any]) -> None:
-        import json
-        if data.get("status") in ("pending", "error"):
+        if data.get("status") in ("pending", "error", "processing", "checking", "locating"):
             return
         self.conn.execute(
-            """
-            INSERT OR REPLACE INTO domain_cache (domain, result_json, updated_at)
-            VALUES (?, ?, ?)
-            """,
+            "INSERT OR REPLACE INTO domain_cache (domain, result_json, updated_at) VALUES (?, ?, ?)",
             (domain, json.dumps(data, ensure_ascii=False), _utc_now()),
         )
         self.conn.commit()
 
-    def upsert_input_rows(self, rows: list[dict[str, str]]) -> int:
-        """
-        Insert new websites as 'pending'. Existing websites are kept as-is
-        so a restartable job never overwrites completed progress.
-        """
+    # ------------------------------------------------------------------
+    # Rows (companies) helpers
+    # ------------------------------------------------------------------
+
+    def upsert_input_rows(self, rows: list[dict[str, str]], job_id: str = "cli") -> int:
         inserted = 0
         for r in rows:
             website = (r.get("website") or "").strip()
@@ -156,34 +259,28 @@ class LocationDB:
                 continue
             cur = self.conn.execute(
                 """
-                INSERT OR IGNORE INTO companies (input_name, website, linkedin_url, status)
-                VALUES (?, ?, ?, 'pending')
+                INSERT OR IGNORE INTO companies (job_id, input_name, website, linkedin_url, company_name, status)
+                VALUES (?, ?, ?, ?, ?, 'pending')
                 """,
-                (r.get("input_name", ""), website, r.get("linkedin_url", "")),
+                (job_id, r.get("input_name", ""), website, r.get("linkedin_url", ""), r.get("input_name", "")),
             )
             inserted += cur.rowcount
         self.conn.commit()
         return inserted
 
-    def get_homepage_cache(self, domain: str) -> Optional[tuple[str, str]]:
+    def get_resumable_rows(self, job_id: str = "cli") -> list[dict[str, Any]]:
         cur = self.conn.execute(
-            "SELECT final_url, html FROM homepage_cache WHERE domain = ?", (domain,)
-        )
-        row = cur.fetchone()
-        if not row:
-            return None
-        return (row["final_url"], row["html"])
-
-    def set_homepage_cache(self, domain: str, final_url: str, html: str) -> None:
-        if not html:
-            return
-        self.conn.execute(
             """
-            INSERT OR REPLACE INTO homepage_cache (domain, final_url, html, updated_at)
-            VALUES (?, ?, ?, ?)
+            SELECT * FROM companies
+            WHERE job_id = ? AND status IN ('pending', 'processing', 'checking', 'locating', 'error')
+            ORDER BY id ASC
             """,
-            (domain, final_url, html, _utc_now()),
+            (job_id,),
         )
+        return [dict(row) for row in cur.fetchall()]
+
+    def mark_processing(self, row_id: int) -> None:
+        self.conn.execute("UPDATE companies SET status = 'processing' WHERE id = ?", (row_id,))
         self.conn.commit()
 
     def save_stage0_result(
@@ -195,7 +292,6 @@ class LocationDB:
         http_code: int,
         final_row_status: Optional[str] = None,
     ) -> None:
-        """Save Stage 0 result immediately; mark website_down/parked as final statuses."""
         if final_row_status:
             self.conn.execute(
                 """
@@ -227,32 +323,14 @@ class LocationDB:
             )
         self.conn.commit()
 
-    def get_resumable_rows(self) -> list[dict[str, Any]]:
-        """Return rows without a final status (resumable across restarts)."""
-        cur = self.conn.execute(
-            """
-            SELECT * FROM companies
-            WHERE status IN ('pending', 'processing', 'checking', 'locating', 'error')
-            ORDER BY id ASC
-            """
-        )
-        return [dict(row) for row in cur.fetchall()]
-
-    def mark_processing(self, row_id: int) -> None:
-        self.conn.execute(
-            "UPDATE companies SET status = 'processing' WHERE id = ?",
-            (row_id,),
-        )
-        self.conn.commit()
-
     def save_result(self, row_id: int, data: dict[str, Any], increment_attempt: bool = True) -> None:
-        """Save a row's result immediately to SQLite."""
         attempts_sql = "attempts + 1" if increment_attempt else "attempts"
         self.conn.execute(
             f"""
             UPDATE companies SET
                 company_name = ?,
                 address = ?,
+                full_address = ?,
                 city = ?,
                 state = ?,
                 country = ?,
@@ -263,6 +341,7 @@ class LocationDB:
                 evidence = ?,
                 confidence = ?,
                 status = ?,
+                needs_review_reason = ?,
                 error = ?,
                 needs_review = ?,
                 attempts = {attempts_sql},
@@ -278,6 +357,7 @@ class LocationDB:
             (
                 data.get("company_name") or "",
                 data.get("address") or "",
+                data.get("full_address") or "",
                 data.get("city") or "",
                 data.get("state") or "",
                 data.get("country") or "",
@@ -288,6 +368,7 @@ class LocationDB:
                 data.get("evidence") or "",
                 data.get("confidence") or "",
                 data.get("status") or "pending",
+                data.get("needs_review_reason") or "",
                 data.get("error") or "",
                 1 if data.get("needs_review") else 0,
                 _utc_now(),
@@ -303,12 +384,76 @@ class LocationDB:
         )
         self.conn.commit()
 
-    def get_all_rows(self) -> list[dict[str, Any]]:
-        cur = self.conn.execute("SELECT * FROM companies ORDER BY id ASC")
+    def update_row_review(
+        self,
+        row_id: int,
+        address: str,
+        full_address: str,
+        city: str,
+        pincode: str,
+    ) -> Optional[dict[str, Any]]:
+        self.conn.execute(
+            """
+            UPDATE companies SET
+                address = ?,
+                full_address = ?,
+                city = ?,
+                pincode = ?,
+                status = 'found',
+                needs_review = 0,
+                needs_review_reason = ''
+            WHERE id = ?
+            """,
+            (address, full_address, city, pincode, row_id),
+        )
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM companies WHERE id = ?", (row_id,)).fetchone()
+        return dict(row) if row else None
+
+    def get_all_rows(self, job_id: Optional[str] = None) -> list[dict[str, Any]]:
+        if job_id is not None:
+            cur = self.conn.execute("SELECT * FROM companies WHERE job_id = ? ORDER BY id ASC", (job_id,))
+        else:
+            cur = self.conn.execute("SELECT * FROM companies ORDER BY id ASC")
         return [dict(row) for row in cur.fetchall()]
 
-    def summary_counts(self) -> dict[str, Any]:
-        rows = self.get_all_rows()
+    def get_job_counts(self, job_id: str) -> dict[str, int]:
+        rows = self.get_all_rows(job_id)
+        total = len(rows)
+        checked = sum(1 for r in rows if r.get("stage0_status"))
+        working = sum(1 for r in rows if r.get("stage0_status") in ("working", "blocked"))
+        website_down = sum(1 for r in rows if r.get("status") == "website_down")
+        parked = sum(1 for r in rows if r.get("status") == "parked")
+        down = website_down + parked
+        found = sum(1 for r in rows if r.get("status") == "found")
+        needs_review = sum(1 for r in rows if r.get("status") == "needs_review")
+        not_found = sum(1 for r in rows if r.get("status") == "not_found")
+        error = sum(1 for r in rows if r.get("status") == "error")
+        pending = sum(1 for r in rows if r.get("status") in ("pending", "processing", "checking", "locating"))
+        located = sum(
+            1 for r in rows
+            if r.get("stage0_status") in ("working", "blocked")
+            and r.get("status") in ("found", "needs_review", "not_found", "error")
+        )
+        processed = total - pending
+        return {
+            "total": total,
+            "checked": checked,
+            "working": working,
+            "down": down,
+            "website_down": website_down,
+            "parked": parked,
+            "located": located,
+            "processed": processed,
+            "found": found,
+            "needs_review": needs_review,
+            "not_found": not_found,
+            "error": error,
+            "pending": pending,
+        }
+
+    def summary_counts(self, job_id: Optional[str] = None) -> dict[str, Any]:
+        rows = self.get_all_rows(job_id)
         by_status: dict[str, int] = {}
         by_source: dict[str, int] = {}
         needs_review_count = 0

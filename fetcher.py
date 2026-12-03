@@ -17,8 +17,19 @@ import httpx
 
 from config import BROWSER_HEADERS, PLAYWRIGHT_TIMEOUT_MS
 
-PASS1_PATHS = ["/", "/contact", "/contact-us", "/about-us", "/privacy-policy"]
-PASS1_SUBPATHS = ["/contact", "/contact-us", "/about-us", "/privacy-policy"]
+PASS1_PATHS = [
+    "/",
+    "/contact",
+    "/contact-us",
+    "/pages/contact-us",
+    "/pages/contact",
+    "/about-us",
+    "/investors",
+    "/investor-relations",
+    "/store-locator",
+    "/privacy-policy",
+]
+PASS1_SUBPATHS = [p for p in PASS1_PATHS if p != "/"]
 REQUEST_TIMEOUT = 10.0
 SITE_TIMEOUT = 30.0
 
@@ -124,6 +135,8 @@ async def fetch_pages_playwright_with_browser(
         base_url,
         urljoin(base_url.rstrip("/") + "/", "contact"),
         urljoin(base_url.rstrip("/") + "/", "contact-us"),
+        urljoin(base_url.rstrip("/") + "/", "pages/contact-us"),
+        urljoin(base_url.rstrip("/") + "/", "pages/contact"),
     ]
     context = None
     try:

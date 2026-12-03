@@ -783,6 +783,7 @@
           <button type="button" class="btn btn-black" id="download-csv-btn" disabled>Download CSV</button>
           <button type="button" class="btn btn-outline" id="download-xlsx-btn" disabled>Download Excel</button>
           <button type="button" class="btn btn-outline" id="download-dead-btn" disabled>Download dead links</button>
+          <button type="button" class="btn btn-primary hidden" id="resume-btn" style="height:44px;">Resume interrupted job</button>
           <button type="button" class="btn btn-outline hidden" id="retry-waiting-btn">Retry waiting rows</button>
         </div>
       </div>
@@ -847,6 +848,11 @@
         <label for="modal-pincode" class="field-label">Pincode</label>
         <input type="text" id="modal-pincode" class="text-input mono" />
       </div>
+    </div>
+
+    <div class="modal-group">
+      <div class="field-label">Reason for Review</div>
+      <div class="evidence-box mono" id="modal-reason" style="max-height:none;">–</div>
     </div>
 
     <div class="modal-group">
@@ -985,6 +991,12 @@ async function uploadSelectedFile(file) {
       headers: { Authorization: "Bearer " + token },
       body: form,
     });
+    if (res.status === 401) {
+      token = "";
+      localStorage.removeItem("clf_token");
+      checkAuth();
+      return;
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.detail || "Upload failed");
@@ -1107,6 +1119,7 @@ function updateJobCard(job) {
   $("pill-parked").textContent = `Parked ${parkedCount}`;
 
   const chip = $("job-status-chip");
+  hide("resume-btn");
   if (job.stage === "completed" || job.status === "done") {
     chip.textContent = "Completed";
     chip.className = "chip chip-found";
@@ -1116,6 +1129,11 @@ function updateJobCard(job) {
     $("download-dead-btn").disabled = false;
     if ((job.pending || 0) > 0) show("retry-waiting-btn");
     else hide("retry-waiting-btn");
+  } else if (job.stage === "interrupted" || job.status === "interrupted") {
+    chip.textContent = "Interrupted";
+    chip.className = "chip chip-review";
+    $("progress-label").textContent = `Interrupted — ${processed} of ${total} websites processed`;
+    show("resume-btn");
   } else if (job.status === "error" || job.stage === "error") {
     chip.textContent = "Error";
     chip.className = "chip chip-notfound";
@@ -1182,10 +1200,13 @@ function renderTable() {
     const reviewBtn = r.status === "needs_review"
       ? `<button type="button" class="btn btn-outline btn-sm" onclick="openReviewModal(${r.index})">Review</button>`
       : "";
-    const reasonText = (r.status === "website_down" || r.status === "parked") && (r.stage0_reason || r.error)
-      ? `<span class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(r.stage0_reason || r.error)}</span>`
+    const reasonVal = (r.status === "needs_review" && r.needs_review_reason)
+      ? r.needs_review_reason
+      : ((r.status === "website_down" || r.status === "parked") ? (r.stage0_reason || r.error) : "");
+    const reasonText = reasonVal
+      ? `<span class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(reasonVal)}</span>`
       : "";
-    const addrDisplay = escapeHtml(r.address) || (reasonText ? "" : "–");
+    const addrDisplay = escapeHtml(r.full_address || r.address) || (reasonText ? "" : "–");
     return `
       <tr>
         <td>${escapeHtml(r.company_name) || "–"}</td>
@@ -1208,6 +1229,7 @@ window.openReviewModal = function(idx) {
   $("modal-address").value = row.address || "";
   $("modal-city").value = row.city || "";
   $("modal-pincode").value = row.pincode || "";
+  $("modal-reason").textContent = row.needs_review_reason || "–";
   $("modal-evidence").textContent = row.evidence || "–";
   const srcLink = $("modal-source-url");
   if (row.source_url) {
@@ -1315,7 +1337,46 @@ $("retry-waiting-btn").addEventListener("click", async () => {
   }
 });
 
+$("resume-btn").addEventListener("click", async () => {
+  if (!currentJobId) return;
+  const btn = $("resume-btn");
+  btn.disabled = true;
+  btn.textContent = "Resuming…";
+  try {
+    const res = await fetch(`/api/jobs/${currentJobId}/resume`, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token },
+    });
+    if (res.ok) startPolling(currentJobId);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Resume interrupted job";
+  }
+});
+
+async function loadLatestJob() {
+  if (!token) return;
+  try {
+    const r = await fetch("/api/jobs", { headers: { Authorization: "Bearer " + token } });
+    if (r.status === 401) {
+      token = "";
+      localStorage.removeItem("clf_token");
+      checkAuth();
+      return;
+    }
+    if (!r.ok) return;
+    const data = await r.json();
+    const jobs = data.jobs || [];
+    if (jobs.length > 0 && jobs[0].stage === "interrupted") {
+      currentJobId = jobs[0].job_id;
+      $("job-id-label").textContent = `Job ${currentJobId}`;
+      startPolling(currentJobId);
+    }
+  } catch {}
+}
+
 checkAuth();
+loadLatestJob();
 </script>
 </body>
 </html>

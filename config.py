@@ -22,6 +22,8 @@ USE_PLACES = os.getenv("USE_PLACES", "false").strip().lower() in ("1", "true", "
 # Gemini Google Search grounding fallback (last resort)
 USE_WEB_SEARCH = os.getenv("USE_WEB_SEARCH", "false").strip().lower() in ("1", "true", "yes")
 MAX_WEB_SEARCH_ROWS = int(os.getenv("MAX_WEB_SEARCH_ROWS", "300"))
+WEB_SEARCH_CONCURRENCY = int(os.getenv("WEB_SEARCH_CONCURRENCY", "1"))
+WEB_SEARCH_DELAY_SECONDS = float(os.getenv("WEB_SEARCH_DELAY_SECONDS", "5.0"))
 
 # Google Sheets (for later step)
 GOOGLE_CREDENTIALS_PATH = os.getenv("GOOGLE_CREDENTIALS_PATH", "").strip()

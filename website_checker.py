@@ -302,7 +302,14 @@ async def check_websites_batch(
     ) as client:
         async def _worker(idx: int, u: str) -> None:
             async with sem:
-                res = await check_single_website(client, u)
+                try:
+                    res = await asyncio.wait_for(check_single_website(client, u), timeout=20.0)
+                except asyncio.TimeoutError:
+                    res = WebsiteCheckResult(
+                        input_url=normalize_url(u) or u,
+                        stage0_status="website_down",
+                        stage0_reason="timeout",
+                    )
                 results[idx] = res
                 if on_checked is not None:
                     on_checked(res)
