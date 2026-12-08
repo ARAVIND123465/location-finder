@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 
-from config import DB_PATH
+from config import DATA_DIR, DB_PATH
 from db import LocationDB
 from extractors import clean_address_text, format_full_address, strip_trailing_geo
 from pipeline import load_input_rows, run_job
@@ -31,14 +31,12 @@ from pipeline import load_input_rows, run_job
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=_ENV_PATH)
 
-_BASE_DIR = Path(__file__).resolve().parent
-_DATA_DIR = Path("/tmp/clf_data") if os.getenv("VERCEL") else _BASE_DIR
-UPLOAD_DIR = _DATA_DIR / "uploads"
-RESULTS_DIR = _DATA_DIR / "results"
+UPLOAD_DIR = DATA_DIR / "uploads"
+RESULTS_DIR = DATA_DIR / "results"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-WEB_DB_PATH = (_DATA_DIR / "locations.db") if os.getenv("VERCEL") else DB_PATH
+WEB_DB_PATH = DB_PATH
 
 MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "20"))
 MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
@@ -69,13 +67,12 @@ def _db() -> LocationDB:
 
 @app.on_event("startup")
 def on_startup() -> None:
-    if not RESTRICT_LOGIN or not APP_EMAIL or not APP_PASSWORD:
+    if RESTRICT_LOGIN and (not APP_EMAIL or not APP_PASSWORD):
+        raise RuntimeError("APP_EMAIL and APP_PASSWORD are required when RESTRICT_LOGIN=true")
+    if not RESTRICT_LOGIN:
         print(
-            "\n[SECURITY WARNING] Open login is active "
-            f"(RESTRICT_LOGIN={RESTRICT_LOGIN}, "
-            f"APP_EMAIL={'set' if APP_EMAIL else 'unset'}, "
-            f"APP_PASSWORD={'set' if APP_PASSWORD else 'unset'}). "
-            "Set RESTRICT_LOGIN=true, APP_EMAIL, and APP_PASSWORD in .env before exposing externally.\n"
+            "\n[SECURITY WARNING] Login is not restricted. "
+            "Set RESTRICT_LOGIN=true and APP_PASSWORD before exposing this service externally.\n"
         )
     db = _db()
     try:
@@ -161,7 +158,7 @@ async def upload_file(file: UploadFile, _: bool = Depends(require_auth)):
             detail=f"Unsupported file type '{suffix}'. Upload a CSV or Excel file.",
         )
 
-    contents = await file.read()
+    contents = await file.read(MAX_FILE_BYTES + 1)
     if len(contents) > MAX_FILE_BYTES:
         raise HTTPException(
             status_code=413,

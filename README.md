@@ -102,7 +102,9 @@ GEMINI_MODEL=gemini-2.5-flash          # Optional — this is the default
 GOOGLE_PLACES_API_KEY=                 # Leave blank to use Nominatim instead
 
 # Web app password (for the browser UI)
-APP_PASSWORD=changeme                  # Set a strong password!
+RESTRICT_LOGIN=false
+APP_EMAIL=
+APP_PASSWORD=
 MAX_FILE_MB=20
 
 # Google Sheets integration (Phase 4 — optional)
@@ -150,13 +152,23 @@ Then open **http://localhost:8000** in your browser.
 
 ### Web UI flow
 
-1. **Sign in** with the password from `APP_PASSWORD` in your `.env` (default: `changeme`).
+1. **Sign in** with the email and password from `APP_EMAIL` and `APP_PASSWORD` when `RESTRICT_LOGIN=true`.
 2. **Drag and drop** a CSV or Excel file onto the upload zone (or click to browse).
 3. Click **Start extraction** — a live progress bar shows Done / Needs Review / Failed counts.
 4. When finished, click **Download results (.xlsx)** to save the Excel file.
 5. If Google Sheets is configured, an **Open Google Sheet** button appears automatically.
 
 > **Tip:** The server keeps running in the background. If you close the browser and return, start a new extraction — previous results are still on disk in the `results/` folder.
+
+### Deploy on Render
+
+The repository includes a `Dockerfile`, `.dockerignore`, and `render.yaml` for a Render Blueprint deployment. The service is configured for Singapore, a persistent 1 GB disk, restricted login, and a single Uvicorn worker.
+
+1. Push the deployment branch to GitHub and connect that branch in Render with **New → Blueprint**.
+2. Enter `GEMINI_API_KEY`, `APP_EMAIL`, and a strong `APP_PASSWORD` when Render asks for the secret values. Keep these values in Render's environment settings; do not commit them to the repository.
+3. Deploy the Blueprint and open the generated `onrender.com` URL.
+
+The disk keeps uploads, result files, and SQLite data across restarts. A disk-backed Render service is paid and runs as a single instance. Avoid deploying this app without the disk: its local files would be lost on restarts.
 
 ---
 
@@ -307,7 +319,10 @@ Run the estimator to see projected time and API cost before processing a large f
 | `GEMINI_API_KEY` | ✅ Yes | — | Google Gemini API key |
 | `GEMINI_MODEL` | No | `gemini-2.5-flash` | Gemini model name |
 | `GOOGLE_PLACES_API_KEY` | No | *(blank)* | Google Places API key for better fallback |
-| `APP_PASSWORD` | No | `changeme` | Password for the web UI login |
+| `RESTRICT_LOGIN` | No | `false` | Require the configured app email and password |
+| `APP_EMAIL` | Required when `RESTRICT_LOGIN=true` | *(blank)* | Email allowed to sign in |
+| `APP_PASSWORD` | Required when `RESTRICT_LOGIN=true` | *(blank)* | Password for the web UI login |
+| `DATA_DIR` | No | Project folder | Directory for the SQLite database and web app uploads/results |
 | `MAX_FILE_MB` | No | `20` | Max upload size in MB |
 | `GOOGLE_CREDENTIALS_PATH` | No | *(blank)* | Path to service account JSON |
 | `GOOGLE_SHEET_ID` | No | *(blank)* | Google Sheet ID to write results to |

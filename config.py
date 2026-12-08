@@ -11,6 +11,12 @@ from dotenv import load_dotenv
 PROJECT_DIR = Path(__file__).resolve().parent
 load_dotenv(dotenv_path=PROJECT_DIR / ".env")
 
+# Use a mounted data directory in production when provided. Vercel keeps its
+# existing /tmp fallback; local runs continue to store files in the project.
+_DEFAULT_DATA_DIR = Path("/tmp/clf_data") if os.getenv("VERCEL") else PROJECT_DIR
+DATA_DIR = Path(os.getenv("DATA_DIR") or _DEFAULT_DATA_DIR).expanduser().resolve()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 # Gemini AI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
@@ -37,7 +43,7 @@ HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "12.0"))
 PLAYWRIGHT_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_TIMEOUT_MS", "20000"))
 
 # SQLite database path
-DB_PATH = PROJECT_DIR / "locations.db"
+DB_PATH = DATA_DIR / "locations.db"
 
 # Paths to try on each website (in order)
 TARGET_PATHS = [
