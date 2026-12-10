@@ -1,12 +1,13 @@
 # Company Location Finder
 
-An internal tool that takes a CSV or Excel file of company website URLs and uses Google Gemini AI to extract each company's physical address. Results are saved to a new Excel file and optionally to a Google Sheet — with a live-progress web UI your team can use in a browser.
+An internal tool that researches uploaded companies, classifies their business model as B2B, B2C, or Services, and can also find their head-office address when a website is provided. Results are saved to CSV/Excel with a live-progress web UI.
 
 ---
 
 ## Table of Contents
 
 - [What It Does](#what-it-does)
+- [Automatic Business-Model Classification](#automatic-business-model-classification)
 - [Quick Start](#quick-start)
 - [Project Structure](#project-structure)
 - [Configuration (.env)](#configuration-env)
@@ -96,7 +97,7 @@ Copy `.env.example` to `.env` and fill in the values:
 ```env
 # Required
 GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-2.5-flash          # Optional — this is the default
+GEMINI_MODEL=gemini-3.5-flash-lite     # Optional — this is the default
 
 # Optional: Google Places fallback (better accuracy than Nominatim)
 GOOGLE_PLACES_API_KEY=                 # Leave blank to use Nominatim instead
@@ -148,8 +149,15 @@ SHEETS_BATCH_SIZE=50
 ./venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-Then open **http://localhost:8000** in your browser.
+Then open **http://localhost:8001** in your browser when using the command above.
 
+On Windows, open this folder in VS Code and choose **Terminal → Run Task → Run Location Finder**. This starts the server on port 8001. Then open **http://127.0.0.1:8001**; do not open `static/index.html` directly. In local mode, any non-empty email and password work unless login restrictions are configured in `.env`.
+
+If this environment blocks the `pip.exe` launcher, install packages through the project Python instead:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
 ### Web UI flow
 
 1. **Sign in** with the email and password from `APP_EMAIL` and `APP_PASSWORD` when `RESTRICT_LOGIN=true`.
@@ -317,7 +325,7 @@ Run the estimator to see projected time and API cost before processing a large f
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `GEMINI_API_KEY` | ✅ Yes | — | Google Gemini API key |
-| `GEMINI_MODEL` | No | `gemini-2.5-flash` | Gemini model name |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model name |
 | `GOOGLE_PLACES_API_KEY` | No | *(blank)* | Google Places API key for better fallback |
 | `RESTRICT_LOGIN` | No | `false` | Require the configured app email and password |
 | `APP_EMAIL` | Required when `RESTRICT_LOGIN=true` | *(blank)* | Email allowed to sign in |
@@ -327,3 +335,16 @@ Run the estimator to see projected time and API cost before processing a large f
 | `GOOGLE_CREDENTIALS_PATH` | No | *(blank)* | Path to service account JSON |
 | `GOOGLE_SHEET_ID` | No | *(blank)* | Google Sheet ID to write results to |
 | `SHEETS_BATCH_SIZE` | No | `50` | Rows to buffer before flushing to Sheets |
+## Automatic Business-Model Classification
+
+Upload a CSV or Excel file with company-name and website columns. The app reads the supplied official website and adds these fields to the live results and downloadable CSV/Excel files:
+
+- business_category: B2B, B2C, Services, or Unknown
+- classification_confidence
+- classification_reason
+- classification_sources
+- classification_status
+
+Classification uses Gemini without Google Search grounding, which keeps text requests within the Gemini free tier. The app first gathers public evidence from the supplied official website; when Gemini is unavailable, conservative local rules use that same evidence. If the site cannot be read or evidence is ambiguous, the row is marked Unknown for review. The website is therefore needed for evidence-based classification. Website URLs also continue through the existing head-office lookup. Never enable billing to run this project.
+
+The supplied company-classifier.n8n.json is an n8n template, not an executable part of this FastAPI app: its Google Sheet ID and Google Sheets/OpenAI credentials are placeholders, and it has no upload trigger or frontend callback. The project now runs the reviewed, evidence-grounded classification step inside the existing upload job, so no separate n8n service or OpenAI credential is needed. Keep the n8n export separate if you later want to import it into an n8n instance.

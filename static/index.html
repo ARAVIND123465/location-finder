@@ -414,6 +414,15 @@
     color: var(--muted);
     margin-top: 12px;
   }
+  .classification-notice {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-left: 3px solid var(--review-fg);
+    border-radius: 8px;
+    background: var(--review-bg);
+    color: var(--review-fg);
+    font-size: 13px;
+  }
 
   /* ── Job Card (Right Column) ────────────────────────────── */
   .job-card {
@@ -726,8 +735,8 @@
       <!-- Left Column -->
       <div>
         <div class="eyebrow">Internal tool</div>
-        <h1 class="hero-title">Find where every company is based.</h1>
-        <p class="hero-desc">Upload a list of websites. Each site is read, the head-office address is pulled out, and anything a person should check is flagged.</p>
+        <h1 class="hero-title">Research and classify every company.</h1>
+        <p class="hero-desc">Upload company names, websites, or both. The app researches each company, classifies its business model, and finds its head-office address when a website is available.</p>
 
         <div class="dropzone" id="drop-zone">
           <input type="file" id="file-input" accept=".csv,.xlsx,.xls" aria-label="Upload CSV or Excel file" />
@@ -746,8 +755,11 @@
           </div>
         </div>
 
-        <button type="button" id="start-btn" class="btn btn-primary" disabled>Start extraction</button>
-        <p class="helper-note">Rows are saved as they finish, so a stopped job can resume.</p>
+        <button type="button" id="start-btn" class="btn btn-primary" disabled>Upload a file first</button>
+        <p class="helper-note">Include company names and website URLs for reliable research. Classification uses the official website and can run without a paid API plan; website rows also get location lookup.</p>
+        <div class="classification-notice hidden" id="classification-notice" role="status">
+          Business-model research checks the supplied official website. If Gemini’s free-tier API is unavailable, clear evidence-based local rules are used and uncertain companies are marked Unknown for review.
+        </div>
       </div>
 
       <!-- Right Column: Job Card -->
@@ -809,6 +821,8 @@
           <thead>
             <tr>
               <th>Company</th>
+              <th>Business model</th>
+              <th>Confidence and evidence</th>
               <th>Address</th>
               <th>City</th>
               <th>Pincode</th>
@@ -817,7 +831,7 @@
             </tr>
           </thead>
           <tbody id="results-tbody">
-            <tr class="empty-row"><td colspan="6">Upload a file and start extraction to see results.</td></tr>
+            <tr class="empty-row"><td colspan="8">Upload a file and start research to see results.</td></tr>
           </tbody>
         </table>
       </div>
@@ -891,6 +905,15 @@ let activeFilter = "all";
 let reviewRowIndex = null;
 
 function checkAuth() {
+  if (window.location.protocol === "file:") {
+    token = "";
+    $("login-error").textContent = "This page was opened directly from disk, so sign-in cannot reach the app. In VS Code, run Terminal → Run Task → Run Location Finder, then open http://127.0.0.1:8000.";
+    show("login-view", "login-error");
+    hide("main-view", "logout-btn", "user-email-badge");
+    $("login-btn").disabled = true;
+    return;
+  }
+  $("login-btn").disabled = false;
   if (token) {
     hide("login-view");
     show("main-view", "logout-btn");
@@ -941,6 +964,7 @@ $("login-btn").addEventListener("click", async () => {
     localStorage.setItem("clf_email", userEmail);
     checkAuth();
   } catch {
+    $("login-error").textContent = "The app server could not be reached. In VS Code, run Terminal → Run Task → Run Location Finder, then open http://127.0.0.1:8000.";
     show("login-error");
     void card.offsetWidth;
     card.classList.add("shake");
@@ -966,6 +990,7 @@ $("logout-btn").addEventListener("click", () => {
 /* ── Upload on file selection ────────────────────────────── */
 async function uploadSelectedFile(file) {
   if (!file) return;
+  currentJobId = null;
   const ext = file.name.split(".").pop().toLowerCase();
   if (!["csv", "xlsx", "xls"].includes(ext)) {
     alert("Please choose a CSV or Excel (.xlsx/.xls) file.");
@@ -977,6 +1002,7 @@ async function uploadSelectedFile(file) {
   hide("drop-empty");
   show("drop-selected");
   $("start-btn").disabled = true;
+  $("start-btn").textContent = "Uploading…";
 
   $("job-status-chip").textContent = "Waiting";
   $("job-status-chip").className = "chip chip-waiting";
@@ -995,6 +1021,7 @@ async function uploadSelectedFile(file) {
       token = "";
       localStorage.removeItem("clf_token");
       checkAuth();
+      $("start-btn").textContent = "Upload a file first";
       return;
     }
     if (!res.ok) {
@@ -1005,8 +1032,9 @@ async function uploadSelectedFile(file) {
     currentJobId = data.job_id;
     $("job-id-label").textContent = `Job ${currentJobId}`;
     $("file-meta").textContent = `${data.total_rows} rows · CSV or Excel · up to 20 MB`;
-    $("progress-label").textContent = `0 of ${data.total_rows} websites processed`;
+    $("progress-label").textContent = `0 of ${data.total_rows} companies researched`;
     $("start-btn").disabled = false;
+    $("start-btn").textContent = "Start extraction";
     $("download-csv-btn").disabled = true;
     $("download-xlsx-btn").disabled = true;
     $("download-dead-btn").disabled = true;
@@ -1015,6 +1043,8 @@ async function uploadSelectedFile(file) {
   } catch (e) {
     $("file-meta").textContent = e.message;
     $("progress-label").textContent = "Upload failed";
+    $("start-btn").disabled = true;
+    $("start-btn").textContent = "Choose a file to retry";
   }
 }
 
@@ -1035,24 +1065,43 @@ dz.addEventListener("drop", e => {
 
 /* ── Start Extraction + Polling ──────────────────────────── */
 $("start-btn").addEventListener("click", async () => {
-  if (!currentJobId) return;
-  $("start-btn").disabled = true;
-  $("download-csv-btn").disabled = true;
-  $("download-xlsx-btn").disabled = true;
-
-  const res = await fetch(`/api/jobs/${currentJobId}/start`, {
-    method: "POST",
-    headers: { Authorization: "Bearer " + token },
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    alert(err.detail || "Could not start job");
-    $("start-btn").disabled = false;
+  if (!currentJobId) {
+    $("file-meta").textContent = "Choose and upload a spreadsheet before starting.";
     return;
   }
-  $("download-dead-btn").disabled = true;
+  $("start-btn").disabled = true;
+  $("start-btn").textContent = "Starting…";
+  $("download-csv-btn").disabled = true;
+  $("download-xlsx-btn").disabled = true;
+  $("progress-label").textContent = "Starting extraction…";
 
-  startPolling(currentJobId);
+  try {
+    const res = await fetch(`/api/jobs/${currentJobId}/start`, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token },
+    });
+    if (res.status === 401) {
+      token = "";
+      localStorage.removeItem("clf_token");
+      checkAuth();
+      throw new Error("Your sign-in expired. Sign in again, then upload the file.");
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Could not start extraction (HTTP ${res.status}).`);
+    }
+    $("download-dead-btn").disabled = true;
+    $("job-status-chip").textContent = "Running";
+    $("job-status-chip").className = "chip chip-review";
+    $("progress-label").textContent = "Extraction started. Updating progress…";
+    $("start-btn").textContent = "Extraction running…";
+    startPolling(currentJobId);
+  } catch (e) {
+    $("file-meta").textContent = e.message || "The app server could not be reached.";
+    $("progress-label").textContent = "Could not start extraction. Check the message above and try again.";
+    $("start-btn").disabled = false;
+    $("start-btn").textContent = "Retry extraction";
+  }
 });
 
 function startPolling(jobId) {
@@ -1123,7 +1172,7 @@ function updateJobCard(job) {
   if (job.stage === "completed" || job.status === "done") {
     chip.textContent = "Completed";
     chip.className = "chip chip-found";
-    $("progress-label").textContent = `Completed — ${processed} of ${total} websites processed`;
+    $("progress-label").textContent = `Completed — ${total} companies researched`;
     $("download-csv-btn").disabled = false;
     $("download-xlsx-btn").disabled = false;
     $("download-dead-btn").disabled = false;
@@ -1132,12 +1181,21 @@ function updateJobCard(job) {
   } else if (job.stage === "interrupted" || job.status === "interrupted") {
     chip.textContent = "Interrupted";
     chip.className = "chip chip-review";
-    $("progress-label").textContent = `Interrupted — ${processed} of ${total} websites processed`;
+    $("progress-label").textContent = `Interrupted — ${processed} of ${total} companies processed`;
     show("resume-btn");
   } else if (job.status === "error" || job.stage === "error") {
     chip.textContent = "Error";
     chip.className = "chip chip-notfound";
     $("progress-label").textContent = job.error_message || "Job failed";
+  } else if (job.stage === "classifying") {
+    const done = job.classification_done || 0;
+    const totalClassifications = job.classification_total || total;
+    pct = totalClassifications > 0 ? Math.round((done / totalClassifications) * 100) : 0;
+    $("progress-fill").style.width = pct + "%";
+    $("progress-bar-wrap").setAttribute("aria-valuenow", String(pct));
+    chip.textContent = "Researching";
+    chip.className = "chip chip-review";
+    $("progress-label").textContent = `Researching business models: ${done} / ${totalClassifications}`;
   } else if (job.stage === "checking") {
     chip.textContent = "Checking";
     chip.className = "chip chip-review";
@@ -1149,7 +1207,7 @@ function updateJobCard(job) {
   } else {
     chip.textContent = "Waiting";
     chip.className = "chip chip-waiting";
-    $("progress-label").textContent = `${processed} of ${total} websites processed`;
+    $("progress-label").textContent = `${processed} of ${total} companies processed`;
   }
 }
 
@@ -1192,7 +1250,7 @@ function renderTable() {
   });
 
   if (!filtered.length) {
-    tbody.innerHTML = `<tr class="empty-row"><td colspan="6">No rows to display.</td></tr>`;
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="8">No rows to display.</td></tr>`;
     return;
   }
 
@@ -1207,9 +1265,19 @@ function renderTable() {
       ? `<span class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(reasonVal)}</span>`
       : "";
     const addrDisplay = escapeHtml(r.full_address || r.address) || (reasonText ? "" : "–");
+    const category = r.business_category || "Unknown";
+    const classificationSource = String(r.classification_sources || "").split(" | ")[0];
+    const sourceLink = /^https?:\/\//i.test(classificationSource)
+      ? `<a href="${escapeHtml(classificationSource)}" target="_blank" rel="noopener noreferrer">Research source</a>`
+      : "";
+    const classificationEvidence = r.classification_reason
+      ? `<span>${escapeHtml(r.classification_reason)}</span>`
+      : "–";
     return `
       <tr>
         <td>${escapeHtml(r.company_name) || "–"}</td>
+        <td><span class="chip ${category === "Unknown" ? "chip-review" : "chip-found"}">${escapeHtml(category)}</span></td>
+        <td><div class="status-wrap"><span>${escapeHtml(r.classification_confidence || "pending")}</span>${classificationEvidence}${sourceLink}</div></td>
         <td class="td-address">${addrDisplay || escapeHtml(r.stage0_reason || r.error) || "–"}</td>
         <td>${escapeHtml(r.city) || "–"}</td>
         <td class="td-mono">${escapeHtml(r.pincode) || "–"}</td>
@@ -1375,8 +1443,21 @@ async function loadLatestJob() {
   } catch {}
 }
 
+async function loadClassificationNotice() {
+  try {
+    const response = await fetch("/api/config");
+    if (!response.ok) return;
+    const config = await response.json();
+    $("classification-notice").classList.toggle(
+      "hidden",
+      Boolean(config.classification_research_enabled),
+    );
+  } catch {}
+}
+
 checkAuth();
 loadLatestJob();
+loadClassificationNotice();
 </script>
 </body>
 </html>

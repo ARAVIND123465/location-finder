@@ -11,6 +11,7 @@ import io
 import json
 import os
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
@@ -23,10 +24,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 
-from config import DATA_DIR, DB_PATH
+from config import DATA_DIR, DB_PATH, GEMINI_API_KEY
 from db import LocationDB
 from extractors import clean_address_text, format_full_address, strip_trailing_geo
-from pipeline import load_input_rows, run_job
+from company_classifier import research_company
+from pipeline import export_job_files, load_input_rows, run_job
 
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=_ENV_PATH)
@@ -145,6 +147,17 @@ async def login(request: Request):
     return {"token": _TOKEN, "email": email}
 
 
+@app.get("/api/config")
+async def public_config():
+    """Expose feature availability without returning any configured secrets."""
+    # Official-site research plus conservative local evidence rules work without
+    # an API key; Gemini enhances the result when a valid free-tier key is set.
+    return {
+        "classification_research_enabled": True,
+        "classification_ai_enabled": bool(GEMINI_API_KEY),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Upload & Job Runner
 # ---------------------------------------------------------------------------
@@ -180,6 +193,12 @@ async def upload_file(file: UploadFile, _: bool = Depends(require_auth)):
         await f.write(contents)
 
     input_rows = load_input_rows(save_path)
+    if not input_rows:
+        save_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="No company names or website URLs were found. Include a Company Name column or put company names in the first column.",
+        )
     db = _db()
     try:
         db.create_job(job_id, file.filename or "upload", str(save_path), len(input_rows))
@@ -220,6 +239,86 @@ async def _run_job_bg(job_id: str) -> None:
         main_loop.call_soon_threadsafe(
             _push_sse, job_id, {"job_id": job_id, "type": "error", "error_message": str(exc)[:300]}
         )
+
+
+async def _run_reclassification_bg(job_id: str) -> None:
+    db = _db()
+    try:
+        job = db.get_job(job_id)
+        if not job:
+            return
+        rows = db.get_all_rows(job_id)
+        total = len(rows)
+        done = 0
+        semaphore = asyncio.Semaphore(1)
+
+        async def classify_row(row: dict[str, Any]) -> None:
+            nonlocal done
+            async with semaphore:
+                name = row.get("input_name") or row.get("company_name") or ""
+                website = row.get("website") or ""
+                if not str(website).startswith(("http://", "https://")):
+                    website = ""
+                try:
+                    result = await research_company(name, website)
+                except Exception as exc:
+                    result = {
+                        "category": "Unknown",
+                        "confidence": "low",
+                        "reason": f"Classification failed safely ({type(exc).__name__}); review this company manually.",
+                        "sources": [],
+                        "status": "error",
+                    }
+                db.save_classification(row["id"], result)
+                done += 1
+                _push_sse(job_id, {
+                    "job_id": job_id, "type": "status", "stage": "classifying",
+                    "status": "running", "classification_total": total,
+                    "classification_done": done,
+                })
+
+        await asyncio.gather(*(classify_row(row) for row in rows))
+        export_job_files(
+            db,
+            job_id=job_id,
+            out_csv=Path(job["csv_path"]) if job.get("csv_path") else None,
+            out_xlsx=Path(job["result_path"]) if job.get("result_path") else None,
+            out_dead_csv=Path(job["dead_links_path"]) if job.get("dead_links_path") else None,
+        )
+        db.update_job(
+            job_id, stage="completed", status="done", error_message="",
+            finished_at=datetime.now(timezone.utc).isoformat(),
+        )
+        _push_sse(job_id, {
+            "job_id": job_id, "type": "status", "stage": "completed",
+            "status": "done", "classification_total": total,
+            "classification_done": done,
+        })
+    except Exception as exc:
+        db.update_job(job_id, stage="error", status="error", error_message=str(exc)[:300])
+        _push_sse(job_id, {
+            "job_id": job_id, "type": "error", "stage": "error",
+            "status": "error", "error_message": str(exc)[:300],
+        })
+    finally:
+        db.close()
+
+
+@app.post("/api/jobs/{job_id}/reclassify")
+async def reclassify_job(job_id: str, background_tasks: BackgroundTasks, _: bool = Depends(require_auth)):
+    db = _db()
+    try:
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job["status"] == "running":
+            raise HTTPException(status_code=409, detail="Wait for the current job to finish before reclassifying.")
+        db.reset_classifications(job_id)
+        db.update_job(job_id, stage="classifying", status="running", error_message="")
+    finally:
+        db.close()
+    background_tasks.add_task(_run_reclassification_bg, job_id)
+    return {"job_id": job_id, "status": "running"}
 
 
 @app.post("/api/jobs/{job_id}/start")
@@ -320,8 +419,13 @@ async def get_results(job_id: str, _: bool = Depends(require_auth)):
             formatted.append({
                 "index": idx,
                 "id": r["id"],
-                "website": r["website"],
+                "website": "" if str(r["website"] or "").startswith("company://") else r["website"],
                 "company_name": r.get("company_name") or r.get("input_name") or "",
+                "business_category": r.get("business_category") or "Unknown",
+                "classification_confidence": r.get("classification_confidence") or "",
+                "classification_reason": r.get("classification_reason") or "",
+                "classification_sources": r.get("classification_sources") or "",
+                "classification_status": r.get("classification_status") or "pending",
                 "address": r.get("address") or "",
                 "full_address": r.get("full_address") or r.get("address") or "",
                 "city": r.get("city") or "",
@@ -370,6 +474,11 @@ async def review_result(job_id: str, row_index: int, request: Request, _: bool =
                 "id": updated["id"],
                 "website": updated["website"],
                 "company_name": updated.get("company_name") or "",
+                "business_category": updated.get("business_category") or "Unknown",
+                "classification_confidence": updated.get("classification_confidence") or "",
+                "classification_reason": updated.get("classification_reason") or "",
+                "classification_sources": updated.get("classification_sources") or "",
+                "classification_status": updated.get("classification_status") or "pending",
                 "address": updated.get("address") or "",
                 "full_address": updated.get("full_address") or "",
                 "city": updated.get("city") or "",
