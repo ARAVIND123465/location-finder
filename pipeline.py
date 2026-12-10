@@ -23,6 +23,7 @@ import httpx
 import pandas as pd
 
 from ai_extractor import QuotaExhaustedError, extract_with_gemini_with_reason
+from company_classifier import research_company
 from config import (
     BROWSER_HEADERS,
     DB_PATH,
@@ -195,28 +196,34 @@ def load_input_rows(file_path: Path) -> list[dict[str, str]]:
         if file_path.suffix.lower() == ".csv"
         else pd.read_excel(file_path)
     )
-    name_col = next(
-        (c for c in df.columns if "name" in str(c).lower() or "brand" in str(c).lower()),
-        df.columns[0],
-    )
+    if df.empty or len(df.columns) == 0:
+        return []
     web_col = next(
         (c for c in df.columns if any(k in str(c).lower() for k in ("website", "url", "domain", "site"))),
-        df.columns[1] if len(df.columns) > 1 else df.columns[0],
+        None,
+    )
+    name_col = next(
+        (
+            c for c in df.columns
+            if any(k in str(c).lower() for k in ("company", "name", "brand"))
+            and not any(k in str(c).lower() for k in ("website", "url", "domain", "site"))
+        ),
+        next((c for c in df.columns if c != web_col), df.columns[0]),
     )
     li_col = next((c for c in df.columns if "linkedin" in str(c).lower()), None)
 
-    seen_domains: set[str] = set()
     rows: list[dict[str, str]] = []
     for _, r in df.iterrows():
-        url = normalize_url(r[web_col])
-        if not url:
+        raw_name = r[name_col] if pd.notna(r[name_col]) else ""
+        input_name = str(raw_name).strip()
+        raw_url = r[web_col] if web_col is not None and pd.notna(r[web_col]) else ""
+        url = normalize_url(raw_url) or ""
+        if not input_name and not url:
             continue
-        dom = domain_of(url)
-        if dom in seen_domains:
-            continue
-        seen_domains.add(dom)
+        if not input_name and url:
+            input_name = domain_of(url).split(":")[0]
         rows.append({
-            "input_name": str(r[name_col]).strip() if pd.notna(r[name_col]) else "",
+            "input_name": input_name,
             "website": url,
             "linkedin_url": str(r[li_col]).strip() if (li_col and pd.notna(r[li_col])) else "",
         })
@@ -233,6 +240,8 @@ def export_job_files(
     rows = db.get_all_rows(job_id)
     export_cols = ["input_name", "website", "linkedin_url"] + OUTPUT_COLUMNS
     df = pd.DataFrame(rows)
+    if "website" in df.columns:
+        df.loc[df["website"].astype(str).str.startswith("company://"), "website"] = ""
     for col in export_cols:
         if col not in df.columns:
             df[col] = ""
@@ -294,10 +303,23 @@ async def run_job(
             inserted = 0
 
         todo = db.get_resumable_rows(job_id=job_id)
+        website_todo = [
+            row for row in todo
+            if str(row.get("website") or "").lower().startswith(("http://", "https://"))
+        ]
+        for row in todo:
+            if row not in website_todo:
+                db.save_result(row["id"], {
+                    "company_name": row.get("input_name") or "",
+                    "status": "not_found",
+                    "needs_review": True,
+                    "needs_review_reason": "missing_website",
+                    "error": "Website not provided; location lookup was skipped.",
+                })
 
         uncached_todo: list[dict[str, Any]] = []
         cached_hits = 0
-        for row in todo:
+        for row in website_todo:
             cached = db.get_cached_domain(domain_of(row["website"])) if use_domain_cache else None
             if cached and cached.get("status") in ("found", "needs_review", "not_found", "website_down", "parked"):
                 db.save_result(row["id"], cached, increment_attempt=False)
@@ -306,7 +328,8 @@ async def run_job(
                 uncached_todo.append(row)
 
         print(
-            f"[{job_id}] Resumable rows: {len(todo)} (new={inserted}, cached={cached_hits}, to_process={len(uncached_todo)})."
+            f"[{job_id}] Resumable rows: {len(todo)} (new={inserted}, cached={cached_hits}, "
+            f"websites_to_process={len(uncached_todo)})."
         )
 
         # ------------------------------------------------------------------
@@ -608,6 +631,34 @@ async def run_job(
                     f"Pass 4 (web_search):   attempted={len(ws_candidates)}, solved={ws_solved}, "
                     f"rejected={ws_rejected}, sent_to_review={ws_review}, avg={ws_avg:.2f}s/row"
                 )
+
+        # Classify every uploaded company, including rows that do not include a website.
+        classification_rows = [
+            row for row in db.get_all_rows(job_id)
+            if row.get("classification_status") in ("pending", "error")
+        ]
+        if classification_rows:
+            db.update_job(job_id, stage="classifying", status="running")
+            _emit("classifying", classification_total=len(classification_rows), classification_done=0)
+            class_sem = asyncio.Semaphore(3)
+            class_done = 0
+
+            async def _classify_row(row: dict[str, Any]) -> None:
+                nonlocal class_done
+                async with class_sem:
+                    result = await research_company(
+                        row.get("input_name") or row.get("company_name") or "",
+                        row.get("website") if str(row.get("website") or "").startswith(("http://", "https://")) else "",
+                    )
+                    db.save_classification(row["id"], result)
+                    class_done += 1
+                    _emit(
+                        "classifying",
+                        classification_total=len(classification_rows),
+                        classification_done=class_done,
+                    )
+
+            await asyncio.gather(*(_classify_row(row) for row in classification_rows))
 
         if sheets_writer is not None:
             sheets_writer.flush()

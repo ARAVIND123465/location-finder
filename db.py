@@ -37,6 +37,11 @@ OUTPUT_COLUMNS = [
     "stage0_reason",
     "final_url",
     "http_code",
+    "business_category",
+    "classification_confidence",
+    "classification_reason",
+    "classification_sources",
+    "classification_status",
 ]
 
 
@@ -114,6 +119,11 @@ class LocationDB:
                 stage0_reason TEXT DEFAULT '',
                 final_url TEXT DEFAULT '',
                 http_code INTEGER DEFAULT 0,
+                business_category TEXT DEFAULT 'Unknown',
+                classification_confidence TEXT DEFAULT '',
+                classification_reason TEXT DEFAULT '',
+                classification_sources TEXT DEFAULT '',
+                classification_status TEXT DEFAULT 'pending',
                 UNIQUE(job_id, website)
             )
             """
@@ -127,6 +137,11 @@ class LocationDB:
             ("stage0_reason", "TEXT DEFAULT ''"),
             ("final_url", "TEXT DEFAULT ''"),
             ("http_code", "INTEGER DEFAULT 0"),
+            ("business_category", "TEXT DEFAULT 'Unknown'"),
+            ("classification_confidence", "TEXT DEFAULT ''"),
+            ("classification_reason", "TEXT DEFAULT ''"),
+            ("classification_sources", "TEXT DEFAULT ''"),
+            ("classification_status", "TEXT DEFAULT 'pending'"),
         ):
             try:
                 self.conn.execute(f"ALTER TABLE companies ADD COLUMN {col} {col_def}")
@@ -253,10 +268,12 @@ class LocationDB:
 
     def upsert_input_rows(self, rows: list[dict[str, str]], job_id: str = "cli") -> int:
         inserted = 0
-        for r in rows:
+        for index, r in enumerate(rows):
             website = (r.get("website") or "").strip()
+            # Keep company-only uploads as distinct rows without sending synthetic
+            # identifiers through the website-location fetchers.
             if not website:
-                continue
+                website = f"company://{job_id}/{index + 1}"
             cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO companies (job_id, input_name, website, linkedin_url, company_name, status)
@@ -267,6 +284,38 @@ class LocationDB:
             inserted += cur.rowcount
         self.conn.commit()
         return inserted
+
+    def save_classification(self, row_id: int, data: dict[str, Any]) -> None:
+        self.conn.execute(
+            """
+            UPDATE companies SET business_category = ?, classification_confidence = ?,
+                classification_reason = ?, classification_sources = ?, classification_status = ?
+            WHERE id = ?
+            """,
+            (
+                data.get("category") or "Unknown",
+                data.get("confidence") or "low",
+                data.get("reason") or "",
+                " | ".join(data.get("sources") or []),
+                data.get("status") or "needs_review",
+                row_id,
+            ),
+        )
+        self.conn.commit()
+
+    def reset_classifications(self, job_id: str) -> int:
+        cur = self.conn.execute(
+            """
+            UPDATE companies
+            SET business_category = 'Unknown', classification_confidence = '',
+                classification_reason = '', classification_sources = '',
+                classification_status = 'pending'
+            WHERE job_id = ?
+            """,
+            (job_id,),
+        )
+        self.conn.commit()
+        return cur.rowcount
 
     def get_resumable_rows(self, job_id: str = "cli") -> list[dict[str, Any]]:
         cur = self.conn.execute(
@@ -430,6 +479,7 @@ class LocationDB:
         not_found = sum(1 for r in rows if r.get("status") == "not_found")
         error = sum(1 for r in rows if r.get("status") == "error")
         pending = sum(1 for r in rows if r.get("status") in ("pending", "processing", "checking", "locating"))
+        classification_done = sum(1 for r in rows if r.get("classification_status") in ("done", "needs_review"))
         located = sum(
             1 for r in rows
             if r.get("stage0_status") in ("working", "blocked")
@@ -450,6 +500,8 @@ class LocationDB:
             "not_found": not_found,
             "error": error,
             "pending": pending,
+            "classification_done": classification_done,
+            "classification_total": total,
         }
 
     def summary_counts(self, job_id: Optional[str] = None) -> dict[str, Any]:
